@@ -1,0 +1,177 @@
+using System.Globalization;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace ChuangJie.Launcher.Core;
+
+public sealed record LauncherUpdate(Version Version, string FileName, Uri DownloadUrl, long Size, string Sha256, string ReleaseNotes);
+
+public sealed class LauncherUpdateService(HttpClient http,NetworkSettings? network=null)
+{
+    public static bool CanApplyAutomatically(LaunchState state,bool hasActiveTask)
+        =>!hasActiveTask&&state is LaunchState.Stopped or LaunchState.Failed;
+    public const string Repository = "lefango/ChuangJie-ComfyUI-Launcher";
+    private const string ReleaseMetadataMarker = "CHUANGJIE_UPDATE_V1";
+    private const string ReleaseBodySelector = "data-test-selector=\"body-content\"";
+    private const int MaxReleasePageBytes = 2 * 1024 * 1024;
+
+    public async Task<LauncherUpdate?> CheckAsync(Version current, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"https://api.github.com/repos/{Repository}/releases/latest");
+        request.Headers.UserAgent.ParseAdd("ChuangJie-ComfyUI-Launcher/" + current.ToString(3));
+        request.Headers.Accept.ParseAdd("application/vnd.github+json");
+        request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
+        using var response = await HttpRecovery.SendAsync(http, () => { var retry = new HttpRequestMessage(request.Method,request.RequestUri); foreach(var h in request.Headers)retry.Headers.TryAddWithoutValidation(h.Key,h.Value); return retry; }, ct);
+        if (response.StatusCode == HttpStatusCode.NotFound) return null;
+        var content = await response.Content.ReadAsStringAsync(ct);
+        if (IsRateLimited(response, content)) return await CheckReleasePageAsync(current, ct);
+        response.EnsureSuccessStatusCode();
+        return ParseApiRelease(content, current);
+    }
+
+    private static bool IsRateLimited(HttpResponseMessage response, string content)
+    {
+        if (response.StatusCode == HttpStatusCode.TooManyRequests) return true;
+        if (response.StatusCode != HttpStatusCode.Forbidden) return false;
+        if (response.Headers.RetryAfter is not null) return true;
+        if (response.Headers.TryGetValues("X-RateLimit-Remaining", out var remaining) && remaining.Any(v => v.Trim() == "0"))
+            return true;
+        return content.Contains("rate limit", StringComparison.OrdinalIgnoreCase)
+            || content.Contains("abuse detection", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static LauncherUpdate? ParseApiRelease(string content, Version current)
+    {
+        using var json = JsonDocument.Parse(content);
+        var root = json.RootElement;
+        if (root.GetProperty("draft").GetBoolean() || root.GetProperty("prerelease").GetBoolean())
+            throw new InvalidDataException("更新源不是正式发布版本");
+        var tag = root.GetProperty("tag_name").GetString() ?? "";
+        if (!TryParseVersion(tag, out var version)) throw new InvalidDataException("更新版本号无效");
+        if (version <= current) return null;
+        var name = $"ChuangJie-ComfyUI-Launcher-{version}-win-x64-Setup.exe";
+        var assets = root.GetProperty("assets").EnumerateArray().Where(a => a.GetProperty("name").GetString() == name).ToArray();
+        if (assets.Length != 1) throw new InvalidDataException("新版缺少唯一的完整 EXE 安装包");
+        var asset = assets[0];
+        var digest = asset.TryGetProperty("digest", out var d) ? d.GetString() ?? "" : "";
+        if (!digest.StartsWith("sha256:", StringComparison.Ordinal) || digest.Length != 71 || !digest[7..].All(Uri.IsHexDigit))
+            throw new InvalidDataException("新版安装包缺少有效 SHA-256 校验值");
+        var expectedUrl = $"https://github.com/{Repository}/releases/download/{tag}/{name}";
+        if (asset.GetProperty("browser_download_url").GetString() != expectedUrl || asset.GetProperty("state").GetString() != "uploaded")
+            throw new InvalidDataException("新版安装包地址或上传状态无效");
+        var size = asset.GetProperty("size").GetInt64();
+        var notes=ReadableNotes(root.TryGetProperty("body",out var body)?body.GetString()??"":"");
+        return CreateUpdate(current, version, name, size, digest[7..], notes);
+    }
+
+    private async Task<LauncherUpdate?> CheckReleasePageAsync(Version current, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"https://github.com/{Repository}/releases/latest");
+        request.Headers.UserAgent.ParseAdd("ChuangJie-ComfyUI-Launcher/" + current.ToString(3));
+        request.Headers.Accept.ParseAdd("text/html,application/xhtml+xml");
+        request.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
+        using var response = await HttpRecovery.SendAsync(http, () => { var retry = new HttpRequestMessage(request.Method,request.RequestUri); foreach(var h in request.Headers)retry.Headers.TryAddWithoutValidation(h.Key,h.Value); return retry; }, ct);
+        response.EnsureSuccessStatusCode();
+        if (response.Content.Headers.ContentType?.MediaType != "text/html")
+            throw new InvalidDataException("备用更新源不是 GitHub Release 页面");
+        if (response.Content.Headers.ContentLength is > MaxReleasePageBytes)
+            throw new InvalidDataException("备用更新页面超过允许大小");
+        var html = await response.Content.ReadAsStringAsync(ct);
+        if (html.Length > MaxReleasePageBytes) throw new InvalidDataException("备用更新页面超过允许大小");
+
+        var matches = Regex.Matches(html,
+            "(?is)<div\\b(?=[^>]*\\b" + ReleaseBodySelector + ")[^>]*>(?<body>.*?)</div\\s*>");
+        if (matches.Count != 1) throw new InvalidDataException("备用更新页面缺少唯一 Release 说明区");
+        var body = WebUtility.HtmlDecode(matches[0].Groups["body"].Value);
+        var metadata = Regex.Matches(body,
+            @"CHUANGJIE_UPDATE_V1\|(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))\|(?<asset>[^|<>\s]+)\|(?<size>[1-9]\d*)\|(?<sha256>[0-9a-fA-F]{64})(?![0-9a-fA-F])",
+            RegexOptions.CultureInvariant);
+        if (metadata.Count != 1) throw new InvalidDataException("备用更新说明缺少唯一有效校验元数据");
+
+        var item = metadata[0];
+        if (!TryParseVersion("v" + item.Groups["version"].Value, out var version))
+            throw new InvalidDataException("备用更新版本号无效");
+        if (!long.TryParse(item.Groups["size"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var size))
+            throw new InvalidDataException("备用安装包大小无效");
+        var name = item.Groups["asset"].Value;
+        var sha256 = item.Groups["sha256"].Value;
+
+        var pageUri = response.RequestMessage?.RequestUri;
+        var expectedPagePath = $"/{Repository}/releases/tag/v{version}";
+        if (pageUri is null || pageUri.Scheme != Uri.UriSchemeHttps
+            || !pageUri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase)
+            || pageUri.AbsolutePath != expectedPagePath)
+            throw new InvalidDataException("备用更新页面与校验版本不匹配");
+
+        var notes=ReadableNotes(Regex.Replace(body,"(?is)<details\\b.*?</details>",""));
+        return CreateUpdate(current, version, name, size, sha256, notes);
+    }
+
+    private static bool TryParseVersion(string tag, out Version version)
+    {
+        var value = tag.StartsWith('v') ? tag[1..] : tag;
+        if (Version.TryParse(value, out var parsed) && parsed.Build >= 0 && parsed.Revision < 0)
+        {
+            version = parsed;
+            return true;
+        }
+        version = new Version(0, 0);
+        return false;
+    }
+
+    private static string ReadableNotes(string body)
+    {
+        body=Regex.Replace(body,"(?is)<details\\b.*?</details>","");
+        body=Regex.Replace(body,"(?is)<h([1-6])\\b[^>]*>",m=>new string('#',int.Parse(m.Groups[1].Value))+" ");
+        body=Regex.Replace(body,"(?is)<br\\s*/?>|</p>|</h[1-6]>","\n");
+        body=Regex.Replace(body,"(?is)<[^>]+>","");
+        return WebUtility.HtmlDecode(body).Trim();
+    }
+
+    private static LauncherUpdate? CreateUpdate(Version current, Version version, string name, long size, string sha256, string notes)
+    {
+        var expectedName = $"ChuangJie-ComfyUI-Launcher-{version}-win-x64-Setup.exe";
+        if (name != expectedName) throw new InvalidDataException("新版安装包名称无效");
+        if (size <= 0) throw new InvalidDataException("新版安装包大小无效");
+        if (sha256.Length != 64 || !sha256.All(Uri.IsHexDigit)) throw new InvalidDataException("新版安装包缺少有效 SHA-256 校验值");
+        var normalized=notes.Replace("\r\n","\n",StringComparison.Ordinal).Trim();
+        var title=Regex.IsMatch(normalized,$"^(?:#\\s*)?创界 ComfyUI 启动器 {Regex.Escape(version.ToString(3))}(?:\\s|$)",RegexOptions.CultureInvariant);
+        bool HasSection(string heading)
+        {
+            var match=Regex.Match(normalized,$"(?m)^## {Regex.Escape(heading)}\\s*$\\s*(?<content>.*?)(?=^## |\\z)",RegexOptions.Singleline|RegexOptions.CultureInvariant);
+            return match.Success&&!string.IsNullOrWhiteSpace(match.Groups["content"].Value);
+        }
+        if(!title||!HasSection("软件用途")||!HasSection("本次更新"))throw new InvalidDataException("新版 Release 说明缺少匹配版本、软件用途或更新内容");
+        if (version <= current) return null;
+        var tag = "v" + version;
+        var expectedUrl = $"https://github.com/{Repository}/releases/download/{tag}/{expectedName}";
+        return new(version, expectedName, new Uri(expectedUrl), size, sha256, normalized);
+    }
+
+    public async Task<string> DownloadAsync(LauncherUpdate update, string directory, IProgress<DownloadProgress>? progress = null, CancellationToken ct = default)
+    {
+        // Use a unique cache directory so failed verification cannot replace a prior verified installer.
+        Directory.CreateDirectory(directory);
+        var destination = Path.Combine(directory, update.FileName);
+        await new DownloadService(http,network:network,channel:"launcher").DownloadAsync(update.DownloadUrl, destination, progress, update.Sha256, ct);
+        try
+        {
+            await VerifyAsync(update, destination, ct);
+            return destination;
+        }
+        catch { File.Delete(destination); throw; }
+    }
+
+    public static async Task VerifyAsync(LauncherUpdate update, string path, CancellationToken ct = default)
+    {
+        await using var stream = File.OpenRead(path);
+        if (stream.Length != update.Size || stream.ReadByte() != 'M' || stream.ReadByte() != 'Z')
+            throw new InvalidDataException("新版安装包大小或 EXE 格式不匹配");
+        stream.Position = 0;
+        var hash = Convert.ToHexString(await SHA256.HashDataAsync(stream, ct));
+        if (!hash.Equals(update.Sha256, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("新版安装包 SHA-256 校验失败");
+    }
+}

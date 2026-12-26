@@ -1,0 +1,6 @@
+.runtime/
+**/bin/
+**/obj/
+.vs/
+*.user
+*.suo

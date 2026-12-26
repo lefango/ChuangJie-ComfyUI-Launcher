@@ -1,0 +1,41 @@
+/* Independent UI copy: fluid layout, no page zoom or transform scaling. */
+:root{--ui-card-width:148px;--ui-card-height:240px;--ui-cover-height:120px;--ui-card-gap:10px;--ui-header-height:112px}
+/* Containers fill the window; interactive elements keep their own dimensions. */
+:is(.page,.version-tabs,#page-model-lora){width:100%;max-width:none;margin-inline:0}
+.page-scroll{min-width:0;min-height:0;scrollbar-gutter:stable}
+.workspace{grid-template-rows:auto minmax(0,1fr)}
+.commandbar{min-width:0;min-height:58px;height:auto;gap:8px;flex-wrap:wrap;padding-block:8px}
+.tabs{min-width:0;max-width:100%;flex-wrap:wrap;height:auto}
+.commands{height:auto;margin-left:auto;flex-wrap:wrap}
+.commands[hidden]{display:none}
+/* A full-width dock must not translate over the status bar during entry. */
+#page-home.active{animation:none}
+
+#page-home .banner,.page .banner{height:var(--ui-header-height);min-height:var(--ui-header-height);padding:18px 22px;margin-bottom:12px;flex-shrink:0;overflow:auto;overflow-wrap:anywhere}
+#page-home .banner h1,.page .banner h1{font-size:22px;overflow-wrap:anywhere}
+#page-home .banner p,.page .banner p{font-size:13px}
+.shortcut-grid{width:100%;max-width:628px;grid-template-columns:repeat(auto-fill,148px);gap:12px;justify-content:start;flex-shrink:0}
+.shortcut{height:48px;min-height:48px;padding:8px 12px;flex-wrap:nowrap;font-size:13px}
+#page-home .home-dock{flex-shrink:0;flex-wrap:wrap}
+#page-home .home-dock .version-info{flex:1 1 280px}
+#page-home .home-dock .primary{flex:0 0 auto;width:210px;height:58px;min-width:210px;max-width:100%;margin-left:auto}
+/* Route containers and headers expand; form height follows its fields. */
+.content-card{padding:12px}
+.settings-row{min-height:54px;padding:9px 12px}
+.kernel-list,.plugin-list{min-height:0}
+.status-left{flex:1}
+.status-dot{flex:none}
+
+@media(max-width:720px){
+  .shortcut-grid{max-width:308px}
+  #page-home .home-dock{margin-top:auto;flex-direction:column;align-items:stretch}
+  #page-home .home-dock .version-info{flex:0 0 auto;width:100%}
+  #page-home .home-dock .primary{align-self:flex-end;width:210px;height:58px;min-width:210px}
+}
+@media(max-width:420px){
+  .brand{font-size:14px;gap:6px}
+  .window-controls button{width:34px}
+  .commandbar .tabs{flex-basis:100%}
+  .shortcut{padding:10px;font-size:12px}
+  .statusbar{gap:8px}
+}

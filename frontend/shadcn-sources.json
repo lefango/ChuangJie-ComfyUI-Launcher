@@ -1,0 +1,38 @@
+[
+  {
+    "component": "button",
+    "source": "https://ui.shadcn.com/r/styles/new-york-v4/button.json",
+    "changes": [
+      "local utils import",
+      "visual overrides in styles.css",
+      "Prettier formatting"
+    ],
+    "officialRegistryContentSha256": "79dd6f75f8136394442202d6b8b922fb269eaad0a5dba579397c9d5b41f893bb",
+    "adaptedBeforeFormattingSha256": "2225154bfac1c4523cac2085ab60ea0959ef6421a671d96a5bbf06ca309443db",
+    "currentFileSha256": "7ed7f08b955c39dfa697e654ef4988196d635a64406a36d9b7fa450922165fd9"
+  },
+  {
+    "component": "input",
+    "source": "https://ui.shadcn.com/r/styles/new-york-v4/input.json",
+    "changes": [
+      "local utils import",
+      "visual overrides in styles.css",
+      "Prettier formatting"
+    ],
+    "officialRegistryContentSha256": "0c9457181f6ddc80969bcf854e92c362903a55b6e889fbef3fd85343ecc4af5b",
+    "adaptedBeforeFormattingSha256": "af76cf636fd81caea3b93177f719bb0043c481889472b7f0f428b60999d8d48f",
+    "currentFileSha256": "44281f596574fe48cb2e46e294c4da15bf4572e0d21cae81322515c45e0fa2f9"
+  },
+  {
+    "component": "switch",
+    "source": "https://ui.shadcn.com/r/styles/new-york-v4/switch.json",
+    "changes": [
+      "local utils import",
+      "visual overrides in styles.css",
+      "Prettier formatting"
+    ],
+    "officialRegistryContentSha256": "743676f33f823ffa8008bbd5eb94cb68e227599447d60e132a202291a395f8e4",
+    "adaptedBeforeFormattingSha256": "0994e1a05e9c161fd90ab67282656d09a39f697f923c4c887608093893105023",
+    "currentFileSha256": "abefd0be167015e46433c0d6658b70e9da1723b0ebe945257952c47049cf2a95"
+  }
+]

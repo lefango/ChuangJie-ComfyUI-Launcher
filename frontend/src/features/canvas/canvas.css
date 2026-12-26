@@ -1,0 +1,237 @@
+.canvas-page {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--background);
+}
+.canvas-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  border: 0;
+  background: var(--background);
+}
+.canvas-empty {
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+  padding: 32px;
+  color: var(--ink);
+  text-align: center;
+}
+.canvas-empty-content { display: grid; justify-items: center; max-width: 460px; gap: 12px; }
+.canvas-empty-icon {
+  display: grid;
+  width: 60px;
+  height: 60px;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.canvas-empty-icon svg { width: 27px; height: 27px; }
+.canvas-empty h1 { margin: 4px 0 0; font-size: 20px; font-weight: 650; }
+.canvas-empty p { margin: 0; color: var(--muted); line-height: 1.65; }
+.canvas-empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 9px; margin-top: 6px; }
+.canvas-empty-actions button { min-width: 150px; }
+.canvas-empty .canvas-status { margin-top: 8px; font-size: 12px; }
+.canvas-hub{display:flex;flex-direction:column;width:100%;height:100%;min-height:0;overflow:hidden;background:var(--background)}
+.canvas-hub-tabs{display:flex;align-items:stretch;gap:3px;flex:0 0 54px;padding:7px 16px 0;border-bottom:1px solid var(--line);background:var(--surface)}
+.canvas-hub-tabs button{display:flex;align-items:center;gap:8px;min-width:126px;padding:0 13px;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--muted);text-align:left;cursor:pointer}
+.canvas-hub-tabs button:hover{color:var(--ink);background:var(--hover)}
+.canvas-hub-tabs button.selected{border-bottom-color:var(--accent);color:var(--ink);background:var(--accent-soft)}
+.canvas-hub-tabs button>span{display:grid;gap:2px}.canvas-hub-tabs strong{font-size:12px;font-weight:650}.canvas-hub-tabs small{color:var(--muted);font-size:9px}.canvas-hub-tabs button.selected>svg{color:var(--accent)}
+.canvas-hub-body{min-width:0;min-height:0;flex:1;overflow:hidden}.canvas-hub-body>.canvas-page{height:100%}
+.canvas-tela-surface { height: 100%; min-height: 0; }
+@media(max-width:700px){.canvas-hub-tabs{padding-left:8px;padding-right:8px}.canvas-hub-tabs button{min-width:0;flex:1;padding:0 9px}.canvas-hub-tabs button>span{display:none}.canvas-hub-tabs button{justify-content:center}}
+
+.infinite-canvas {
+  --infinite-canvas-grid-size: 30px;
+  --infinite-canvas-grid-x: 0px;
+  --infinite-canvas-grid-y: 0px;
+  --infinite-canvas-grid: color-mix(in srgb, var(--accent) 13%, transparent);
+  --infinite-canvas-grid-major: color-mix(in srgb, var(--accent) 22%, transparent);
+  --infinite-canvas-pointer-x: 50%;
+  --infinite-canvas-pointer-y: 50%;
+  position: relative;
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  color: var(--ink);
+  background: var(--background);
+}
+.infinite-canvas-viewport {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  background: radial-gradient(ellipse at 50% 42%, color-mix(in srgb, var(--accent) 5%, transparent), transparent 68%), var(--background);
+  isolation: isolate;
+}
+.infinite-canvas-viewport.is-panning { cursor: grabbing; }
+.infinite-canvas-background {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(90deg, var(--infinite-canvas-grid) .7px, transparent .7px),
+    linear-gradient(0deg, var(--infinite-canvas-grid) .7px, transparent .7px),
+    linear-gradient(90deg, var(--infinite-canvas-grid-major) .8px, transparent .8px),
+    linear-gradient(0deg, var(--infinite-canvas-grid-major) .8px, transparent .8px);
+  background-position:
+    var(--infinite-canvas-grid-x) var(--infinite-canvas-grid-y),
+    var(--infinite-canvas-grid-x) var(--infinite-canvas-grid-y),
+    var(--infinite-canvas-grid-x) var(--infinite-canvas-grid-y),
+    var(--infinite-canvas-grid-x) var(--infinite-canvas-grid-y);
+  background-size:
+    var(--infinite-canvas-grid-size) var(--infinite-canvas-grid-size),
+    var(--infinite-canvas-grid-size) var(--infinite-canvas-grid-size),
+    calc(var(--infinite-canvas-grid-size) * 4) calc(var(--infinite-canvas-grid-size) * 4),
+    calc(var(--infinite-canvas-grid-size) * 4) calc(var(--infinite-canvas-grid-size) * 4);
+}
+.infinite-canvas-ripple-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: var(--infinite-canvas-pointer-opacity, 0);
+  transition: opacity .32s ease;
+}
+.infinite-canvas-pointer-glow {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 420px;
+  height: 420px;
+  border-radius: 50%;
+  background: radial-gradient(circle at center, color-mix(in srgb, var(--accent) 9%, transparent), transparent 72%);
+  transform: translate3d(var(--infinite-canvas-pointer-x, 50%), var(--infinite-canvas-pointer-y, 50%), 0) translate(-50%, -50%);
+  will-change: transform;
+}
+.infinite-canvas-ripple {
+  position: absolute;
+  width: clamp(150px, 24vw, 300px);
+  aspect-ratio: 1;
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
+  border-radius: 50%;
+  box-shadow: inset 0 0 14px color-mix(in srgb, var(--accent) 9%, transparent);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: infinite-canvas-ripple-spread 560ms cubic-bezier(.2, .58, .3, 1) forwards;
+}
+.infinite-canvas-ripple::after {
+  content: "";
+  position: absolute;
+  inset: 14%;
+  border: inherit;
+  border-radius: inherit;
+  animation: infinite-canvas-ripple-trail 620ms 65ms cubic-bezier(.2, .58, .3, 1) forwards;
+}
+@keyframes infinite-canvas-ripple-spread {
+  from { transform: translate(-50%, -50%) scale(.22); opacity: .46; }
+  to { transform: translate(-50%, -50%) scale(1); opacity: 0; }
+}
+@keyframes infinite-canvas-ripple-trail {
+  from { transform: scale(.6); opacity: .36; }
+  to { transform: scale(1.12); opacity: 0; }
+}
+.infinite-canvas-controls {
+  position: absolute;
+  right: 22px;
+  bottom: 20px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px;
+  border: 1px solid color-mix(in srgb, var(--line) 82%, var(--accent));
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  box-shadow: 0 8px 28px #00000030;
+  backdrop-filter: blur(14px);
+}
+.infinite-canvas-controls button {
+  width: 32px;
+  height: 32px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color .18s, background-color .18s, box-shadow .18s;
+}
+.infinite-canvas-controls button:hover,
+.infinite-canvas-controls button:focus-visible {
+  color: var(--accent);
+  background: var(--hover);
+}
+.infinite-canvas-controls button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.infinite-canvas-controls button:disabled {
+  color: var(--muted);
+  opacity: .48;
+  cursor: not-allowed;
+}
+.infinite-canvas-zoom {
+  min-width: 48px;
+  padding: 0 6px;
+  color: var(--ink);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.infinite-canvas-controls button + .infinite-canvas-zoom,
+.infinite-canvas-zoom + button {
+  border-left: 1px solid var(--line);
+  border-radius: 0;
+}
+.infinite-canvas-hint {
+  position: absolute;
+  top: 16px;
+  left: 20px;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 9px;
+  border: 1px solid color-mix(in srgb, var(--line) 80%, var(--accent));
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--surface) 90%, transparent);
+  color: var(--muted);
+  font-size: 11px;
+  pointer-events: none;
+  backdrop-filter: blur(12px);
+}
+@media (max-width: 620px) {
+  .infinite-canvas-controls {
+    right: 12px;
+    bottom: 12px;
+  }
+  .infinite-canvas-hint { top: 12px; left: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .infinite-canvas-controls button { transition: none; }
+  .infinite-canvas-ripple-layer { transition: none; }
+  .infinite-canvas-pointer-glow, .infinite-canvas-ripple { display: none; }
+}

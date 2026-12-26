@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="none">
+  <defs>
+    <linearGradient id="arc" x1="68" y1="4" x2="23" y2="78" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fff1bd"/><stop offset=".37" stop-color="#efc073"/><stop offset=".65" stop-color="#ffe2a1"/><stop offset="1" stop-color="#ac691e"/>
+    </linearGradient>
+    <linearGradient id="orbit" x1="9" y1="83" x2="97" y2="46" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#cb8d3e"/><stop offset=".38" stop-color="#ffdf98"/><stop offset=".58" stop-color="#fff5d1"/><stop offset="1" stop-color="#e2a24e"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#arc)" d="M80 16C47-8 7 15 7 51c0 9 3 17 7 23 6 1 14 0 21-2C13 40 46 6 80 16Z"/>
+  <path fill="url(#orbit)" d="M4 77c26 6 73-13 88-40 1 7-3 17-9 25C63 89 21 98 4 77Z"/>
+  <path fill="url(#arc)" d="M27 91c27 3 56-12 68-35-4 31-37 50-68 35Z"/>
+  <path fill="url(#orbit)" d="M55 21c3 15 6 18 21 21-15 3-18 6-21 21-3-15-6-18-21-21 15-3 18-6 21-21Z"/>
+  <circle fill="url(#arc)" cx="84.5" cy="26.5" r="5.5"/>
+</svg>

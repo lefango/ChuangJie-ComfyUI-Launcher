@@ -1,0 +1,95 @@
+.versions-feature {
+  display: flow-root;
+  min-width: 0;
+  max-width: none;
+  margin: 0;
+  padding: 0 22px 24px;
+  color: var(--ink);
+  font-size: 12px;
+}
+.versions-feature .kernel-heading { margin: 1px 0 14px; font-size: 17px; line-height: 1.5; font-weight: 650; letter-spacing: -.3px; }
+.versions-feature .kernel-toolbar,
+.versions-feature .plugin-toolbar,
+.versions-feature .toolbar-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.versions-feature .kernel-toolbar { margin: 0 0 11px; }
+.versions-feature .kernel-toolbar [data-slot="button"] { height: 33px; }
+.versions-feature .kernel-toolbar p { margin: 0; color: var(--muted); }
+.versions-feature .kernel-list,
+.versions-feature .plugin-list { min-width: 0; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); box-shadow: var(--shadow); scrollbar-gutter: stable; }
+.versions-feature .kernel-list { max-height: calc(100dvh - 280px); }
+.versions-feature .kernel-table,
+.versions-feature .plugin-table { width: 100%; border-collapse: separate; border-spacing: 0; text-align: left; font-size: 12px; }
+.versions-feature th { position: sticky; top: 0; z-index: 1; padding: 12px 14px; background: var(--field); color: var(--muted); font-weight: 600; white-space: nowrap; border-bottom: 1px solid var(--line); }
+.versions-feature td { padding: 11px 14px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+.versions-feature tbody tr:last-child td { border-bottom: 0; }
+.versions-feature tbody tr:hover { background: var(--hover); }
+.versions-feature tr.is-current { background: color-mix(in srgb, var(--accent-soft) 60%, var(--surface)); }
+.versions-feature .version-id { width: 85px; font-variant-numeric: tabular-nums; }
+.versions-feature .version-col { width: 90px; white-space: nowrap; }
+.versions-feature .version-subject { min-width: 180px; max-width: 420px; overflow-wrap: anywhere; }
+.versions-feature .date-col { width: 155px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.versions-feature .current-col { width: 56px; text-align: center; }
+.versions-feature .current-check { width: 18px; height: 18px; display: inline-flex; justify-content: center; align-items: center; border: 1px solid var(--line); border-radius: 4px; vertical-align: middle; color: var(--on-accent); }
+.versions-feature .current-check[aria-checked="true"] { background: var(--accent); border-color: var(--accent); }
+.versions-feature .action-col { width: 84px; white-space: nowrap; }
+.versions-feature .component-description,
+.versions-feature .component-note { font-size: 12px; line-height: 1.7; color: var(--muted); }
+.versions-feature .component-description { margin: 0 0 16px; }
+.versions-feature .component-note { margin: 12px 0; overflow-wrap: anywhere; white-space: pre-line; }
+.versions-feature .component-detection { display: grid; grid-template-columns: minmax(95px,150px) minmax(0,1fr); gap: 6px 12px; margin: 0 0 16px; }
+.versions-feature .component-detection dt { color: var(--muted); }
+.versions-feature .component-detection dd { margin: 0; overflow-wrap: anywhere; white-space: pre-line; }
+.versions-feature .component-list { min-height: 220px; }
+.versions-feature .component-table { min-width: 620px; }
+.versions-feature .component-table th:first-child { width: 150px; }
+.versions-feature .component-table th:last-child { width: 130px; }
+.versions-feature .component-table td { overflow-wrap: anywhere; }
+.versions-feature .cuda-table { min-width: 320px; }
+.versions-feature .cuda-table th:first-child { width: auto; }
+.versions-feature .component-version { font-variant-numeric: tabular-nums; }
+.versions-feature .component-detail { white-space: pre-line; }
+.versions-feature .component-source { width: 200px; max-width: 260px; color: var(--muted); white-space: pre-line; }
+.versions-feature .component-feedback { margin: 0 0 11px; }
+.versions-feature .component-details { margin-top: 16px; border-top: 1px solid var(--line); }
+.versions-feature .component-details summary { padding: 12px 0; color: var(--muted); cursor: pointer; }
+.versions-feature .component-details summary:hover { color: var(--ink); }
+.versions-feature .component-details summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
+.versions-feature .version-actions,
+.versions-feature .plugin-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.versions-feature .component-package-tools { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; margin: 0 0 14px; }
+.versions-feature .component-package-tools label { display: grid; gap: 6px; min-width: 0; }
+.versions-feature .component-package-tools input { width: 220px; max-width: 100%; font-size: 12px; background: var(--field); }
+.versions-feature .component-empty { text-align: center; color: var(--muted); padding: 24px; line-height: 1.7; }
+.versions-feature .banner { margin-bottom: 16px; }
+.versions-feature .banner h1 { margin: 0; font-size: 22px; font-weight: 650; }
+.versions-feature .banner p { margin: 8px 0 0; }
+.versions-feature .plugin-install-form { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 10px; margin: 0 0 16px; }
+.versions-feature .plugin-install-form input { height: 42px; background: var(--field); font-size: 12px; }
+.versions-feature .plugin-install-form button { height: 42px; min-width: 88px; }
+.versions-feature .plugin-toolbar { margin: 0 0 12px; }
+.versions-feature .plugin-count { font-weight: 600; }
+.versions-feature .required-plugin,
+.versions-feature .protected-label { color: var(--muted); }
+.versions-feature .plugin-table { min-width: 830px; }
+.versions-feature .plugin-list { max-height: calc(100dvh - 375px); min-height: 220px; }
+.versions-feature .enable-col { width: 55px; text-align: center; }
+.versions-feature .name-col { min-width: 170px; }
+.versions-feature .url-col { min-width: 160px; max-width: 280px; }
+.versions-feature .plugin-url { display: block; overflow-wrap: anywhere; }
+.versions-feature .actions-col { width: 240px; }
+.versions-feature .plugin-check { width: 16px; height: 16px; vertical-align: middle; accent-color: var(--accent); cursor: pointer; }
+.versions-feature .plugin-check:disabled { cursor: not-allowed; opacity: .55; }
+.versions-feature .required-badge { display: block; width: fit-content; margin-top: 5px; padding: 2px 6px; color: var(--accent); background: var(--accent-soft); border-radius: 4px; font-size: 10px; }
+.versions-dialog .version-choice-label { display: grid; gap: 8px; color: var(--muted); font-size: 12px; }
+.versions-dialog .version-choice { min-width: 0; max-width: 100%; width: 100%; padding: 10px; color: var(--ink); background: var(--field); border: 1px solid var(--line); border-radius: 6px; }
+.versions-dialog .versions-loading { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+.versions-dialog .dialog-description { overflow-wrap: anywhere; }
+@media (max-width: 720px) {
+  .versions-feature { padding: 0 12px 16px; }
+  .versions-feature .component-detection { grid-template-columns: 95px minmax(0,1fr); }
+  .versions-feature .component-package-tools { gap: 10px; }
+  .versions-feature .plugin-install-form { gap: 7px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .versions-feature *, .versions-dialog * { transition-duration: 0s !important; }
+}
