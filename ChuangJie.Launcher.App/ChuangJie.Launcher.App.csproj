@@ -4,7 +4,7 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <AssemblyName>创界ComfyUI启动器</AssemblyName>
-    <Version>0.8.8</Version>
+    <Version>0.8.9</Version>
     <Product>创界 ComfyUI 启动器</Product>
     <ApplicationIcon>ui\launcher.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
