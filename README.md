@@ -25,6 +25,10 @@
 - **ComfyUI-ChuangJie 节点包**  
   启动器可以在选定的 ComfyUI 环境中安装和管理公开的 `ComfyUI-ChuangJie` 节点包。节点包提供创界 LoRA 管理器、分辨率选择、保存图像和加载素材图像节点，并附带简体中文界面词库。启动器安装包内置的 `ComfyUI-ChuangJie-Material-Image` 是独立的素材图像节点包，用于从启动器图片库读取素材。
 
+## 发布与升级
+
+Windows x64 安装程序发布在[旧仓库 Releases](https://github.com/lefango/ChuangJie-ComfyUI-Launcher/releases)。启动器 0.8.8 与 0.9.0 使用该仓库的正式 Release 更新通道。0.8.9 使用了新仓库更新通道，需手动下载并覆盖安装 0.9.0 一次。升级时选择原安装目录，启动器配置和 ComfyUI 用户数据会保留。详见[0.9.0 发布说明](文档/发布记录/0.9.0/发布说明.md)。
+
 ## 从本仓库构建
 
 ### 前端

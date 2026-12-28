@@ -12,23 +12,16 @@ public sealed class LauncherUpdateService(HttpClient http,NetworkSettings? netwo
 {
     public static bool CanApplyAutomatically(LaunchState state,bool hasActiveTask)
         =>!hasActiveTask&&state is LaunchState.Stopped or LaunchState.Failed;
-    public const string Repository = "lefango/comfyui";
     public const string LegacyRepository = "lefango/ChuangJie-ComfyUI-Launcher";
-    public const string LauncherTagPrefix = "launcher-v";
     private const string LauncherReleaseTitlePrefix = "创界 ComfyUI 启动器 ";
     private const string ReleaseMetadataMarker = "CHUANGJIE_UPDATE_V1";
     private const string ReleaseBodySelector = "data-test-selector=\"body-content\"";
     private const int MaxReleasePageBytes = 2 * 1024 * 1024;
 
-    public async Task<LauncherUpdate?> CheckAsync(Version current, CancellationToken ct = default)
-    {
-        ct.ThrowIfCancellationRequested();
-        try { return await CheckNamespacedReleasesAsync(current, ct); }
-        catch (RateLimitException) { return await CheckNamespacedSearchPageAsync(current, ct); }
-    }
+    public Task<LauncherUpdate?> CheckAsync(Version current, CancellationToken ct = default)
+        => CheckLegacyAsync(current, ct);
 
-    // Used by the 0.8.8 -> 0.8.9 transition validation. The old installed
-    // client remains compiled against this legacy repository and /latest path.
+    // Keep the existing legacy entry point while the launcher uses the original update channel.
     public async Task<LauncherUpdate?> CheckLegacyAsync(Version current, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
@@ -39,77 +32,6 @@ public sealed class LauncherUpdateService(HttpClient http,NetworkSettings? netwo
         if (IsRateLimited(response, content)) return await CheckLegacyReleasePageAsync(current, ct);
         response.EnsureSuccessStatusCode();
         return ParseApiRelease(content, current, LegacyRepository);
-    }
-
-    private async Task<LauncherUpdate?> CheckNamespacedReleasesAsync(Version current, CancellationToken ct)
-    {
-        LauncherUpdate? best = null;
-        for (var page = 1; page <= 10; page++)
-        {
-            using var request = CreateApiRequest(
-                $"https://api.github.com/repos/{Repository}/releases?per_page=100&page={page}", current);
-            using var response = await SendAsync(request, ct);
-            if (response.StatusCode == HttpStatusCode.NotFound) return best;
-            var content = await response.Content.ReadAsStringAsync(ct);
-            if (IsRateLimited(response, content)) throw new RateLimitException();
-            response.EnsureSuccessStatusCode();
-            using var json = JsonDocument.Parse(content);
-            if (json.RootElement.ValueKind != JsonValueKind.Array)
-                throw new InvalidDataException("启动器 Release 列表格式无效");
-            var releases = json.RootElement.EnumerateArray().ToArray();
-            if (releases.Length == 0) return best;
-            foreach (var release in releases)
-            {
-                var candidate = ParseNamespacedRelease(release, current);
-                if (candidate is not null && (best is null || candidate.Version > best.Version)) best = candidate;
-            }
-            if (releases.Length < 100) return best;
-        }
-        return best;
-    }
-
-    private async Task<LauncherUpdate?> CheckNamespacedSearchPageAsync(Version current, CancellationToken ct)
-    {
-        var query = Uri.EscapeDataString(LauncherTagPrefix.TrimEnd('-'));
-        using var request = new HttpRequestMessage(HttpMethod.Get,
-            $"https://github.com/{Repository}/releases?q={query}");
-        request.Headers.UserAgent.ParseAdd("ChuangJie-ComfyUI-Launcher/" + current.ToString(3));
-        request.Headers.Accept.ParseAdd("text/html,application/xhtml+xml");
-        request.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
-        using var response = await SendAsync(request, ct);
-        response.EnsureSuccessStatusCode();
-        if (response.Content.Headers.ContentType?.MediaType != "text/html")
-            throw new InvalidDataException("备用更新源不是 GitHub Release 搜索页面");
-        if (response.Content.Headers.ContentLength is > MaxReleasePageBytes)
-            throw new InvalidDataException("备用更新页面超过允许大小");
-        var html = await response.Content.ReadAsStringAsync(ct);
-        if (html.Length > MaxReleasePageBytes) throw new InvalidDataException("备用更新页面超过允许大小");
-
-        var decoded = WebUtility.HtmlDecode(html);
-        LauncherUpdate? best = null;
-        var blocks = Regex.Matches(html,
-            "(?is)<div\\b(?=[^>]*\\b" + ReleaseBodySelector + ")[^>]*>(?<body>.*?)</div\\s*>");
-        var sources = blocks.Count == 0 ? [html] : blocks.Select(m => m.Groups["body"].Value).ToArray();
-        foreach (var source in sources)
-        {
-            var metadata = Regex.Match(WebUtility.HtmlDecode(source),
-                ReleaseMetadataMarker + @"\|(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))\|(?<asset>[^|<>\s]+)\|(?<size>[1-9]\d*)\|(?<sha256>[0-9a-fA-F]{64})(?![0-9a-fA-F])",
-                RegexOptions.CultureInvariant);
-            if (!metadata.Success) continue;
-            if (!TryParseVersion("v" + metadata.Groups["version"].Value, out var version)) continue;
-            var tag = LauncherTagPrefix + version.ToString(3);
-            if (!decoded.Contains($"/{Repository}/releases/tag/{tag}", StringComparison.Ordinal)) continue;
-            var title = LauncherReleaseTitlePrefix + version.ToString(3);
-            if (!decoded.Contains(title, StringComparison.Ordinal)) continue;
-            if (!long.TryParse(metadata.Groups["size"].Value, NumberStyles.None,
-                    CultureInfo.InvariantCulture, out var size))
-                throw new InvalidDataException("备用安装包大小无效");
-            var candidate = CreateUpdate(current, version, metadata.Groups["asset"].Value, size,
-                metadata.Groups["sha256"].Value, ReadableNotes(Regex.Replace(source,
-                    "(?is)<details\\b.*?</details>", "")), Repository, tag);
-            if (candidate is not null && (best is null || candidate.Version > best.Version)) best = candidate;
-        }
-        return best;
     }
 
     private async Task<LauncherUpdate?> CheckLegacyReleasePageAsync(Version current, CancellationToken ct)
@@ -201,31 +123,6 @@ public sealed class LauncherUpdateService(HttpClient http,NetworkSettings? netwo
         return CreateUpdate(current, version, name, size, digest[7..], notes, repository, tag);
     }
 
-    private static LauncherUpdate? ParseNamespacedRelease(JsonElement root, Version current)
-    {
-        var tag = root.GetProperty("tag_name").GetString() ?? "";
-        if (!tag.StartsWith(LauncherTagPrefix, StringComparison.Ordinal) ||
-            root.GetProperty("draft").GetBoolean() || root.GetProperty("prerelease").GetBoolean())
-            return null;
-        if (!TryParseVersion(tag[LauncherTagPrefix.Length..], out var version)) return null;
-        var title = root.TryGetProperty("name", out var nameElement) ? nameElement.GetString() ?? "" : "";
-        if (title != LauncherReleaseTitlePrefix + version.ToString(3)) return null;
-        var name = $"ChuangJie-ComfyUI-Launcher-{version}-win-x64-Setup.exe";
-        var assets = root.GetProperty("assets").EnumerateArray()
-            .Where(a => a.GetProperty("name").GetString() == name).ToArray();
-        if (assets.Length != 1) throw new InvalidDataException("新版缺少唯一的完整 EXE 安装包");
-        var asset = assets[0];
-        var digest = asset.TryGetProperty("digest", out var d) ? d.GetString() ?? "" : "";
-        var url = asset.GetProperty("browser_download_url").GetString() ?? "";
-        var expectedUrl = $"https://github.com/{Repository}/releases/download/{tag}/{name}";
-        if (!digest.StartsWith("sha256:", StringComparison.Ordinal) || digest.Length != 71 || !digest[7..].All(Uri.IsHexDigit))
-            throw new InvalidDataException("新版安装包缺少有效 SHA-256 校验值");
-        if (url != expectedUrl || asset.GetProperty("state").GetString() != "uploaded")
-            throw new InvalidDataException("新版安装包地址或上传状态无效");
-        var notes = ReadableNotes(root.TryGetProperty("body", out var body) ? body.GetString() ?? "" : "");
-        return CreateUpdate(current, version, name, asset.GetProperty("size").GetInt64(), digest[7..], notes, Repository, tag);
-    }
-
     private static bool TryParseVersion(string tag, out Version version)
     {
         var value = tag.StartsWith('v') ? tag[1..] : tag;
@@ -290,5 +187,4 @@ public sealed class LauncherUpdateService(HttpClient http,NetworkSettings? netwo
         if (!hash.Equals(update.Sha256, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("新版安装包 SHA-256 校验失败");
     }
 
-    private sealed class RateLimitException : Exception;
 }
