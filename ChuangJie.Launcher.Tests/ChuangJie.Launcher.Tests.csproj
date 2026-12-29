@@ -1,1 +1,17 @@
-<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include="..\ChuangJie.Launcher.Core\ChuangJie.Launcher.Core.csproj" /><ProjectReference Include="..\ChuangJie.Launcher.SampleExtension\ChuangJie.Launcher.SampleExtension.csproj" ReferenceOutputAssembly="false" /></ItemGroup></Project>
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <ProcessFixtureOutputPath>$(MSBuildThisFileDirectory)..\.runtime\bin\ChuangJie.Launcher.ProcessFixture\$(Configuration)\$(TargetFramework)\</ProcessFixtureOutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\ChuangJie.Launcher.Core\ChuangJie.Launcher.Core.csproj" />
+    <ProjectReference Include="..\ChuangJie.Launcher.SampleExtension\ChuangJie.Launcher.SampleExtension.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\ChuangJie.Launcher.Native\tests\process_fixture\ChuangJie.Launcher.ProcessFixture.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+  <Target Name="CopyProcessFixtureToTestOutput" AfterTargets="Build">
+    <ItemGroup>
+      <ProcessFixtureFiles Include="$(ProcessFixtureOutputPath)*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(ProcessFixtureFiles)" DestinationFolder="$(OutDir)process-fixture" />
+  </Target>
+</Project>

@@ -17,6 +17,8 @@
 
 extern "C" {
 
+// ABI v1 requests and responses are UTF-8 JSON. Process operations include
+// process.prepare/run/read/cancel and launch.start/status/logs/stop/release.
 CJ_LAUNCHER_NATIVE_EXPORT std::uint32_t CJ_LAUNCHER_NATIVE_CALL cj_launcher_abi_version();
 
 CJ_LAUNCHER_NATIVE_EXPORT void* CJ_LAUNCHER_NATIVE_CALL cj_launcher_invoke(

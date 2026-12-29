@@ -92,10 +92,12 @@ public sealed record CommandSpec(string FileName, IReadOnlyList<string> Argument
     IReadOnlyDictionary<string, string?>? Environment = null)
 {
     public Action<DownloadProgress>? OnDownloadProgress { get; init; }
+    public TimeSpan? Timeout { get; init; }
 }
 public sealed record CommandResult(int ExitCode, string StandardOutput, string StandardError)
 {
-    public bool Success => ExitCode == 0;
+    public bool TimedOut { get; init; }
+    public bool Success => ExitCode == 0 && !TimedOut;
     public void EnsureSuccess() { if (!Success) throw new InvalidOperationException($"命令失败 ({ExitCode})：{StandardError}\n{StandardOutput}"); }
 }
 public interface IProcessRunner
@@ -123,4 +125,9 @@ public sealed record DownloadProgress(long Received, long? Total)
 public sealed record DependencyInstallProgress(string Dependency,string Detail,string Message,double? Percent,
     double? BytesPerSecond=null,double? RemainingSeconds=null);
 public enum LaunchState { Stopped, Starting, Running, Stopping, Failed }
-public sealed record LaunchStatus(LaunchState State, string Message, int? ProcessId = null, Uri? Address = null);
+public sealed record LaunchStatus(LaunchState State, string Message, int? ProcessId = null, Uri? Address = null)
+{
+    public int? ExitCode { get; init; }
+    public string? ErrorCode { get; init; }
+    public string? ErrorMessage { get; init; }
+}

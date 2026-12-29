@@ -13,12 +13,25 @@ public sealed class LaunchMissingDependencyException(string message,string outpu
 
 public sealed class LaunchService(IProcessRunner runner) : IAsyncDisposable
 {
+    private const int DefaultReadyTimeoutMs = 180000;
     // Kept in the service contract for callers; long-running children are owned here.
     private readonly IProcessRunner runnerContract = runner ?? throw new ArgumentNullException(nameof(runner));
     private readonly SemaphoreSlim gate = new(1, 1);
+    private readonly int readyTimeoutMs = DefaultReadyTimeoutMs;
     private Process? process;
+    private string? nativeSessionId;
+    private long nativeLogCursor;
+    private readonly StringBuilder nativeOutput = new();
     private CancellationTokenSource? lifetime;
     private Task? outputPump;
+    private Task? nativeObserverTask;
+
+    internal LaunchService(IProcessRunner runner, int readyTimeoutMs) : this(runner)
+    {
+        if (readyTimeoutMs <= 0)
+            throw new ArgumentOutOfRangeException(nameof(readyTimeoutMs));
+        this.readyTimeoutMs = readyTimeoutMs;
+    }
     public event Action<string>? Log;
     public event Action<LaunchStatus>? StatusChanged;
     public LaunchStatus Status { get; private set; } = new(LaunchState.Stopped, "未运行");
@@ -56,14 +69,24 @@ public sealed class LaunchService(IProcessRunner runner) : IAsyncDisposable
         try
         {
             if (process is { HasExited: false }) throw new InvalidOperationException("此启动器的 ComfyUI 已在运行");
+            if (nativeSessionId is not null)
+            {
+                if (Status.State is LaunchState.Starting or LaunchState.Running or LaunchState.Stopping)
+                    throw new InvalidOperationException("此启动器的 ComfyUI 已在运行");
+                await ReleaseNativeSessionAsync(nativeSessionId);
+            }
             if (!File.Exists(profile.PythonPath)) throw new FileNotFoundException("找不到 Python 解释器", profile.PythonPath);
             if (!File.Exists(Path.Combine(profile.ComfyPath,"main.py"))) throw new FileNotFoundException("找不到 ComfyUI/main.py");
             var args = BuildArguments(profile);
-            try
+            var useNativeLaunch = HasNativeLaunchOperations();
+            if (!useNativeLaunch)
             {
-                var bind = new TcpListener(IPAddress.Parse(profile.Launch.Host), profile.Launch.Port); bind.Start(); bind.Stop();
+                try
+                {
+                    var bind = new TcpListener(IPAddress.Parse(profile.Launch.Host), profile.Launch.Port); bind.Start(); bind.Stop();
+                }
+                catch (SocketException ex) { throw new InvalidOperationException($"端口 {profile.Launch.Port} 已被占用，请先停止占用进程或更换端口。", ex); }
             }
-            catch (SocketException ex) { throw new InvalidOperationException($"端口 {profile.Launch.Port} 已被占用，请先停止占用进程或更换端口。", ex); }
             SageAttentionState? attention=null;
             if(RequiresSageAttention(profile)&&!string.IsNullOrWhiteSpace(managedRoot))
             {
@@ -96,9 +119,25 @@ public sealed class LaunchService(IProcessRunner runner) : IAsyncDisposable
                 try{foreach(var (key,value) in SageAttentionService.EnvironmentFor(attention))childEnvironment[key]=value;}
                 catch(Exception ex){Log?.Invoke("已安装的 SageAttention 组件校验失败，将由 ComfyUI 启动结果决定是否提示修复："+ex.Message);}
             }
+            Log?.Invoke($"Python：{profile.PythonPath}\n工作目录：{profile.ComfyPath}\n参数：{string.Join(" ",args.Select(a => a.Contains(' ') ? '"'+a+'"' : a))}");
+            if (useNativeLaunch)
+            {
+                lifetime?.Dispose();
+                lifetime = new CancellationTokenSource();
+                using var startupLifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.Token);
+                Set(LaunchState.Starting, "正在启动…");
+                await StartNativeAsync(
+                    profile,
+                    args,
+                    childEnvironment,
+                    RequiresSageAttention(profile),
+                    startupLifetime.Token,
+                    lifetime.Token);
+                return;
+            }
+
             process = new Process { StartInfo = ProcessRunner.StartInfo(new(profile.PythonPath,args,profile.ComfyPath,childEnvironment)) };
             var owned = process; Set(LaunchState.Starting, "正在启动…");
-            Log?.Invoke($"Python：{profile.PythonPath}\n工作目录：{profile.ComfyPath}\n参数：{string.Join(" ",args.Select(a => a.Contains(' ') ? '"'+a+'"' : a))}");
             try
             {
                 // Publish the PID before releasing the same OS lock used by offline writes.
@@ -117,7 +156,8 @@ public sealed class LaunchService(IProcessRunner runner) : IAsyncDisposable
                 var host = profile.Launch.Host is "0.0.0.0" or "::" ? "127.0.0.1" : profile.Launch.Host;
                 var address = new UriBuilder("http",host,profile.Launch.Port).Uri;
                 using var client = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(2) };
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token); timeout.CancelAfter(TimeSpan.FromMinutes(3));
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+                timeout.CancelAfter(TimeSpan.FromMilliseconds(readyTimeoutMs));
                 while (true)
                 {
                     timeout.Token.ThrowIfCancellationRequested();
@@ -153,6 +193,216 @@ public sealed class LaunchService(IProcessRunner runner) : IAsyncDisposable
         }
         finally { gate.Release(); }
     }
+    private static bool HasNativeLaunchOperations()
+        => NativeLauncherBackend.SupportsOperation("launch.start")
+            && NativeLauncherBackend.SupportsOperation("launch.status")
+            && NativeLauncherBackend.SupportsOperation("launch.logs")
+            && NativeLauncherBackend.SupportsOperation("launch.stop")
+            && NativeLauncherBackend.SupportsOperation("launch.release");
+
+    private async Task StartNativeAsync(
+        EnvironmentProfile profile,
+        IReadOnlyList<string> arguments,
+        IReadOnlyDictionary<string, string?> childEnvironment,
+        bool requiresSageAttention,
+        CancellationToken cancellationToken,
+        CancellationToken sessionLifetime)
+    {
+        try
+        {
+            NativeLaunchStatus started;
+            using (await LoraEnvironmentLease.AcquireAsync(profile.ComfyPath, cancellationToken))
+            {
+                started = await Task.Run(
+                    () => NativeLauncherBackend.LaunchStart(
+                        profile.PythonPath,
+                        arguments,
+                        profile.ComfyPath,
+                        childEnvironment,
+                        profile.Launch.Host,
+                        profile.Launch.Port,
+                        readyTimeoutMs),
+                    CancellationToken.None);
+            }
+
+            nativeSessionId = started.SessionId;
+            nativeLogCursor = 0;
+            nativeOutput.Clear();
+            ApplyNativeStatus(started);
+
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                DrainNativeLogs(started.SessionId);
+                var status = await Task.Run(() => NativeLauncherBackend.LaunchStatus(started.SessionId), CancellationToken.None);
+                if (status.State is "failed" or "stopped")
+                {
+                    DrainNativeLogsCompletely(started.SessionId);
+                    ApplyNativeStatus(status);
+                    if (status.ErrorCode == "readiness_timeout")
+                        throw new OperationCanceledException("ComfyUI 未能在启动时限内就绪。", cancellationToken);
+                    if (status.ErrorCode == "process_exited" &&
+                        requiresSageAttention &&
+                        LooksLikeMissingSageAttention(nativeOutput.ToString()))
+                        throw new LaunchMissingDependencyException(
+                            "ComfyUI 启动失败：缺少 SageAttention / Triton 依赖。",
+                            Tail(nativeOutput.ToString()));
+                    throw CreateNativeLaunchFailure(status);
+                }
+                ApplyNativeStatus(status);
+                if (status.State == "running")
+                {
+                    nativeObserverTask = ObserveNativeExitAsync(started.SessionId, sessionLifetime);
+                    return;
+                }
+                await Task.Delay(150, cancellationToken);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (nativeSessionId is not null)
+            {
+                try
+                {
+                    await StopAndReleaseNativeSessionAsync(nativeSessionId);
+                }
+                catch (Exception cleanupError)
+                {
+                    Log?.Invoke($"清理 Native 启动会话失败：{cleanupError.Message}");
+                }
+            }
+            var failure = ex is NativeLauncherException { Code: "address_in_use" }
+                ? new InvalidOperationException(
+                    $"端口 {profile.Launch.Port} 已被占用，请先停止占用进程或更换端口。",
+                    ex)
+                : ex;
+            if (Status.State != LaunchState.Failed)
+                Set(LaunchState.Failed, failure is OperationCanceledException ? "启动已取消或超时" : failure.Message);
+            if (!ReferenceEquals(failure, ex))
+                throw failure;
+            throw;
+        }
+    }
+
+    private async Task ObserveNativeExitAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested && nativeSessionId == sessionId)
+            {
+                DrainNativeLogs(sessionId);
+                var status = await Task.Run(() => NativeLauncherBackend.LaunchStatus(sessionId), CancellationToken.None);
+                if (status.State is "failed" or "stopped")
+                    DrainNativeLogsCompletely(sessionId);
+                else
+                    DrainNativeLogs(sessionId);
+                ApplyNativeStatus(status);
+                if (status.State is "failed" or "stopped")
+                    return;
+                await Task.Delay(500, cancellationToken);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            Log?.Invoke($"读取 Native 启动状态失败：{ex.Message}");
+        }
+    }
+
+    private void ApplyNativeStatus(NativeLaunchStatus status)
+    {
+        var state = status.State switch
+        {
+            "starting" => LaunchState.Starting,
+            "running" => LaunchState.Running,
+            "stopping" => LaunchState.Stopping,
+            "stopped" => LaunchState.Stopped,
+            "failed" => LaunchState.Failed,
+            _ => throw new InvalidOperationException($"Native 返回未知启动状态：{status.State}"),
+        };
+        var message = state switch
+        {
+            LaunchState.Starting => "正在启动…",
+            LaunchState.Running => "运行中",
+            LaunchState.Stopping => "正在停止…",
+            LaunchState.Stopped => "未运行",
+            LaunchState.Failed when status.ErrorCode == "readiness_timeout" => "启动已取消或超时",
+            LaunchState.Failed => status.ErrorMessage ?? $"ComfyUI 启动失败（{status.ErrorCode ?? "native_error"}）",
+            _ => status.ErrorMessage ?? status.State,
+        };
+        var processId = state is LaunchState.Starting or LaunchState.Running or LaunchState.Stopping
+            ? status.ProcessId
+            : null;
+        var address = state == LaunchState.Running ? status.Address : null;
+        var nextStatus = new LaunchStatus(state, message, processId, address)
+        {
+            ExitCode = status.ExitCode,
+            ErrorCode = status.ErrorCode,
+            ErrorMessage = status.ErrorMessage,
+        };
+        if (Status == nextStatus)
+            return;
+        Status = nextStatus;
+        StatusChanged?.Invoke(Status);
+    }
+
+    private bool DrainNativeLogPage(string sessionId)
+    {
+        var batch = NativeLauncherBackend.LaunchLogs(sessionId, nativeLogCursor);
+        nativeLogCursor = batch.Cursor;
+        if (batch.Truncated)
+            Log?.Invoke("Native 日志缓存已截断，早期输出无法读取。");
+        foreach (var entry in batch.Entries)
+        {
+            nativeOutput.AppendLine(entry.Text);
+            if (nativeOutput.Length > 64 * 1024)
+                nativeOutput.Remove(0, nativeOutput.Length - 64 * 1024);
+            Log?.Invoke(entry.Text);
+        }
+        return batch.Entries.Count == 200;
+    }
+
+    private void DrainNativeLogs(string sessionId) => DrainNativeLogPage(sessionId);
+
+    private void DrainNativeLogsCompletely(string sessionId)
+    {
+        while (DrainNativeLogPage(sessionId)) { }
+    }
+
+    private Exception CreateNativeLaunchFailure(NativeLaunchStatus status)
+    {
+        var captured = nativeOutput.ToString();
+        var tail = Tail(captured);
+        var message = status.ErrorMessage ?? $"ComfyUI 启动失败（{status.ErrorCode ?? "native_error"}）。";
+        if (status.ExitCode is { } exitCode)
+            message += $" 退出码 {exitCode}。";
+        if (tail.Length > 0)
+            message += $"\n最近输出：\n{tail}";
+        return new InvalidOperationException(message);
+    }
+
+    private async Task StopAndReleaseNativeSessionAsync(string sessionId)
+    {
+        var status = await Task.Run(() => NativeLauncherBackend.LaunchStop(sessionId), CancellationToken.None);
+        DrainNativeLogsCompletely(sessionId);
+        if (status.State is "stopped" or "failed")
+        {
+            ApplyNativeStatus(status);
+            await Task.Run(() => NativeLauncherBackend.LaunchRelease(sessionId), CancellationToken.None);
+            if (nativeSessionId == sessionId)
+                nativeSessionId = null;
+        }
+    }
+
+    private async Task ReleaseNativeSessionAsync(string sessionId)
+    {
+        await Task.Run(() => NativeLauncherBackend.LaunchRelease(sessionId), CancellationToken.None);
+        if (nativeSessionId == sessionId)
+            nativeSessionId = null;
+    }
+
     private async Task ObserveExitAsync(Process owned)
     {
         try
@@ -167,6 +417,25 @@ public sealed class LaunchService(IProcessRunner runner) : IAsyncDisposable
         lifetime?.Cancel(); await gate.WaitAsync(ct);
         try
         {
+            if (nativeSessionId is { } sessionId)
+            {
+                if (nativeObserverTask is not null)
+                {
+                    try { await nativeObserverTask; }
+                    catch (OperationCanceledException) { }
+                    nativeObserverTask = null;
+                }
+                if (Status.State is LaunchState.Starting or LaunchState.Running)
+                    Set(LaunchState.Stopping, "正在停止…");
+                var status = await Task.Run(
+                    () => NativeLauncherBackend.LaunchStop(sessionId),
+                    CancellationToken.None);
+                DrainNativeLogsCompletely(sessionId);
+                ApplyNativeStatus(status);
+                if (status.State is "stopped" or "failed")
+                    await ReleaseNativeSessionAsync(sessionId);
+                return;
+            }
             if (process is { HasExited: false } owned)
             {
                 Set(LaunchState.Stopping,"正在停止…"); ProcessRunner.KillOwned(owned); await owned.WaitForExitAsync(ct); if (outputPump != null) await outputPump;
