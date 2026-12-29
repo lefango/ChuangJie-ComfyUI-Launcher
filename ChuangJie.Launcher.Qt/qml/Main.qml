@@ -17,6 +17,7 @@ ApplicationWindow {
     title: "创界 · ComfyUI 启动器"
 
     property string currentPage: "dashboard"
+    property var canvasHostObject: canvasHost
 
     Theme {
         id: appTheme
@@ -83,6 +84,7 @@ ApplicationWindow {
             DashboardPage {
                 adapter: launcherWindow.adapter
                 theme: appTheme
+                canvasHost: launcherWindow.canvasHostObject
             }
 
             LogsPage {

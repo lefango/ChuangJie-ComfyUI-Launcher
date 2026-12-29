@@ -2,6 +2,7 @@
 import QtQuick 6.12
 import QtQuick.Controls 6.12
 import QtQuick.Layouts 6.12
+import QtQuick.Window 6.12
 
 ScrollView {
     id: page
@@ -9,6 +10,7 @@ ScrollView {
 
     required property LauncherAdapter adapter
     required property Theme theme
+    property var canvasHost
 
     clip: true
     contentWidth: availableWidth
@@ -390,6 +392,26 @@ ScrollView {
                         verticalAlignment: Text.AlignVCenter
                     }
                 }
+            }
+        }
+
+        Rectangle {
+            objectName: "comfyCanvasPanel"
+            visible: page.adapter.running
+                     && page.adapter.snapshot.launchDestination === "canvas"
+                     && page.canvasHost !== null
+            Layout.fillWidth: true
+            Layout.preferredHeight: visible ? 440 : 0
+            radius: 13
+            color: page.theme.panel
+            border.color: page.theme.border
+            border.width: 1
+            clip: true
+
+            WindowContainer {
+                anchors.fill: parent
+                anchors.margins: 1
+                window: page.canvasHost ? page.canvasHost.webWindow : null
             }
         }
 

@@ -1,6 +1,6 @@
 # 创界 Qt Quick 启动器宿主
 
-这是一个独立的 Windows x64 Qt Quick 宿主，使用 `ChuangJie.Launcher` 模块加载 QML，并通过 C++ `LauncherAdapter` 连接后端。当前 `MockLauncherBackend` 仅在内存中模拟状态与事件，不读取或写入正式配置，也不启动 ComfyUI。
+这是一个 Windows x64 Qt Quick 宿主，使用 ChuangJie.Launcher 模块加载 QML，并通过 C++ LauncherAdapter 连接 Native ABI v1 后端。正常运行默认读取 settings.json、启动和管理真实 ComfyUI 进程，状态与日志来自 Native launch session。MockLauncherBackend 保留给 --mock、--smoke 和 --demo-failure。ComfyUI 运行且目标设为 canvas 时，工作台内嵌 WebView2 原版画布。
 
 ## 构建环境
 
@@ -15,51 +15,65 @@ $source = Join-Path (Get-Location) 'ChuangJie.Launcher.Qt'
 $debugBuild = Join-Path (Get-Location) '.runtime\qt-host\build-debug'
 $releaseBuild = Join-Path (Get-Location) '.runtime\qt-host\release\build'
 $standalone = Join-Path (Get-Location) '.runtime\qt-host\release\standalone'
+$webView2 = Join-Path (Get-Location) '.runtime\packages\Microsoft.Web.WebView2.1.0.4443.33'
 ```
 
-构建文件均位于 Git 忽略的 `.runtime/qt-host/`。
+构建文件均位于 Git 忽略的 `.runtime/qt-host/`。先从 NuGet 安装 Microsoft.Web.WebView2 1.0.4443.33 包，再把 `$webView2` 设为解压后的包根目录。可用 NuGet CLI 获取包。
+
+```powershell
+$nugetPackages = Join-Path (Get-Location) '.runtime\packages'
+& nuget.exe install Microsoft.Web.WebView2 -Version 1.0.4443.33 -OutputDirectory $nugetPackages
+```
+
+配置 CMake 时通过 `-DWEBVIEW2_SDK_ROOT="$webView2"` 传入该目录。SDK 需要包含 `build/native/include/WebView2.h` 和 `build/native/x64/WebView2LoaderStatic.lib`。配置值可来自同名环境变量，也可通过 CMake cache 参数提供。运行画布还需要系统已安装 Microsoft Edge WebView2 Runtime。
 
 ## Debug 与 CTest
 
 配置并构建启用 Qt Test smoke 的 Debug 版本。
 
 ```powershell
-cmd /c ('call "' + $vcVars + '" && "' + $cmake + '" -S "' + $source + '" -B "' + $debugBuild + '" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_MAKE_PROGRAM="' + $ninja + '" -DCMAKE_PREFIX_PATH="' + $qtRoot + '" -DBUILD_TESTING=ON')
+cmd /c ('call "' + $vcVars + '" && "' + $cmake + '" -S "' + $source + '" -B "' + $debugBuild + '" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_MAKE_PROGRAM="' + $ninja + '" -DCMAKE_PREFIX_PATH="' + $qtRoot + '" -DWEBVIEW2_SDK_ROOT="' + $webView2 + '" -DBUILD_TESTING=ON')
 cmd /c ('call "' + $vcVars + '" && "' + $cmake + '" --build "' + $debugBuild + '" --config Debug --parallel')
 cmd /c ('call "' + $vcVars + '" && "' + $cmake + '" -E chdir "' + $debugBuild + '" ctest --output-on-failure')
 ```
 
 CTest 以 offscreen 平台和 Basic 控件样式运行，并给测试进程设置 Qt `bin` 目录的 `PATH`。QtTest 详细结果写到 `.runtime/qt-host/build-debug/bin/smoke-output.txt`。覆盖项包括控件鼠标点击、启动失败及重试、启动/停止/取消、状态快照、进度与日志、进度终止事件匹配、导航、环境标识、命令白名单、旧环境拒绝、本地文件接受与远端 URL 拒绝，以及活动任务和失败态下关闭收束。
 
-普通 Debug 窗口可以这样启动。`--demo-failure` 让第一次启动进入模拟失败，便于手动检查错误提示和重试。
+默认入口使用 Native ABI v1。`--mock` 显式选择模拟后端，`--demo-failure` 让模拟后端第一次启动失败，`--smoke` 运行 CTest 对应的交互 smoke。
 
 ```powershell
 $debugExe = Join-Path $debugBuild 'bin\ChuangJie.Launcher.Qt.exe'
 $previousPath = $env:Path
 try {
     $env:Path = (Join-Path $qtRoot 'bin') + [IO.Path]::PathSeparator + $env:Path
-    & $debugExe
+    & $debugExe --data-root 'D:/path/to/launcher-data'
+    & $debugExe --mock
     & $debugExe --demo-failure
 } finally {
     $env:Path = $previousPath
 }
 ```
 
+`--data-root` 指向启动器数据目录，Qt 宿主从其中读取和保存 `settings.json`，并将 WebView2 用户数据放入 `webview2\`。为复用 WPF 启动器当前配置，应把参数设为同一安装的数据目录。未传参数时 Qt 使用自身 `QStandardPaths::AppLocalDataLocation`，不会自动寻找 WPF 安装数据。Qt 启动器读取 `ActiveProfileId` 对应的 `Profiles` 项，使用该项的 `PythonPath`、`ComfyPath` 和 `Launch` 设置。
+
+运行状态、实时日志和错误显示在启动台与运行日志页。Native session 日志随会话保存在内存中，界面按游标增量读取。画布只在服务 readiness 检查成功后连接到该会话地址，WebView2 profile 位于数据目录下的 webview2。关闭窗口会停止并释放 Native session。
+
 ## Release 与独立部署
 
 Release 正式运行目标关闭 smoke 代码后构建，并使用 `windeployqt` 收集 Qt Quick 运行依赖。
 
 ```powershell
-cmd /c ('call "' + $vcVars + '" && "' + $cmake + '" -S "' + $source + '" -B "' + $releaseBuild + '" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MAKE_PROGRAM="' + $ninja + '" -DCMAKE_PREFIX_PATH="' + $qtRoot + '" -DBUILD_TESTING=OFF')
+cmd /c ('call "' + $vcVars + '" && "' + $cmake + '" -S "' + $source + '" -B "' + $releaseBuild + '" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MAKE_PROGRAM="' + $ninja + '" -DCMAKE_PREFIX_PATH="' + $qtRoot + '" -DWEBVIEW2_SDK_ROOT="' + $webView2 + '" -DBUILD_TESTING=OFF')
 cmd /c ('call "' + $vcVars + '" && "' + $cmake + '" --build "' + $releaseBuild + '" --config Release --parallel')
 $releaseExe = Join-Path $releaseBuild 'bin\ChuangJie.Launcher.Qt.exe'
 New-Item -ItemType Directory -Force -Path $standalone | Out-Null
 Copy-Item $releaseExe (Join-Path $standalone 'ChuangJie.Launcher.Qt.exe') -Force
+Copy-Item (Join-Path $releaseBuild 'bin\ChuangJie.Launcher.Native.dll') $standalone -Force
 $windeployqt = Join-Path $qtRoot 'bin\windeployqt.exe'
 & $windeployqt --release --no-translations --qmldir (Join-Path $source 'qml') --dir $standalone (Join-Path $standalone 'ChuangJie.Launcher.Qt.exe')
 ```
 
-Release executable 路径为 `.runtime/qt-host/release/build/bin/ChuangJie.Launcher.Qt.exe`。独立部署路径为 `.runtime/qt-host/release/standalone/ChuangJie.Launcher.Qt.exe`。运行独立部署版本时可使用干净的系统 `PATH`，不需要把 Qt 安装目录加入全局环境。
+Release executable 路径为 `.runtime/qt-host/release/build/bin/ChuangJie.Launcher.Qt.exe`。独立部署路径为 `.runtime/qt-host/release/standalone/ChuangJie.Launcher.Qt.exe`。Native DLL 与 EXE 同目录。运行独立部署版本时可使用干净的系统 `PATH`，不需要把 Qt 安装目录加入全局环境。
 
 ## 后端接口
 
@@ -67,7 +81,7 @@ Release executable 路径为 `.runtime/qt-host/release/build/bin/ChuangJie.Launc
 
 当前模拟后端实现 `launcher.start`、`launcher.stop`、`console.stop`、`progress.cancel`、`console.cancel`、`settings.setTheme`，以及 `models.move` 和 `tela.importAsset` 的文件校验反馈。其它登记在白名单中的命令由 adapter 明确反馈当前宿主未实现。
 
-仓库当前已提交的 Native C ABI v1 提供 `config.read`、`config.save` 和 `process.prepare`。`process.prepare` 只规范化 pip 参数和子进程 Python 环境变量，不启动或终止进程。并行 worktree 中尚未提交的进程 runner 不属于已冻结接口，因此此宿主当前没有真实 ComfyUI 进程生命周期接入。
+Native ABI v1 由同一 CMake 构建生成 `ChuangJie.Launcher.Native.dll`，与 Qt 可执行文件输出到同一个 `bin` 目录。Qt 后端通过 `ChuangJieLauncherNative_GetApi` 加载 ABI，调用配置读写与 launch session 的 start、status、stop、release 接口。启动参数以 `-u main.py --disable-auto-launch` 开头，再附加监听地址、端口和配置的启动选项。服务 readiness 成功后，画布加载该 session 返回的 ComfyUI 地址。状态、进度和增量日志由 session status 响应更新，界面展示在启动台和运行日志页。关闭宿主会停止并释放 session。
 
 文件拖放入口把本地 URL 列表交给 `submitFiles`，adapter 再限制命令、环境、文件类型和数量后传递本地路径。普通 `{command,payload}` JSON 消息不接受额外脚本字段，也不能代替文件对象通道。
 
