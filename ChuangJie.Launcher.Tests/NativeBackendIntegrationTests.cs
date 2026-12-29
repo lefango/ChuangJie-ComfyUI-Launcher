@@ -20,7 +20,8 @@ public static class NativeBackendIntegrationTests
         new("core/native launch session reaches ready, streams logs and releases owned process tree", NativeLaunchSessionLifecycle),
         new("core/config fallback preserves schema and UTF-8 compatibility", ConfigCompatibilityFallback),
         new("core/native adapter contract when DLL is colocated", NativeAdapterContract),
-        new("core/native config store roundtrip when DLL is colocated", NativeConfigStoreRoundtrip)
+        new("core/native config store roundtrip when DLL is colocated", NativeConfigStoreRoundtrip),
+        new("core/native HTTPS uses colocated TLS backend plugin", NativeHttpsDownload)
     ];
 
     private static Task ProcessPreparationEnvironment()
@@ -417,5 +418,31 @@ public static class NativeBackendIntegrationTests
         Test.Equal("Native 配置", loaded.Profiles[0].Name);
         Test.Equal("browser", loaded.LaunchDestination);
         Test.True(NativeLauncherBackend.ConfigRead(path).Exists);
+    }
+
+    private static async Task NativeHttpsDownload()
+    {
+        if (Environment.GetEnvironmentVariable("CJ_TEST_NATIVE_HTTPS") != "1") return;
+
+        Test.True(NativeLauncherBackend.NativeAvailable, "colocated Native DLL did not load");
+        Test.True(NativeLauncherBackend.SupportsOperation("network.download"),
+            "colocated Native DLL does not expose network.download");
+        var plugin = Path.Combine(AppContext.BaseDirectory, "tls", "qschannelbackend.dll");
+        Test.True(File.Exists(plugin), $"colocated Schannel plugin is missing: {plugin}");
+
+        var destination = Path.Combine(Test.Fixture("native-https-download"), "example.html");
+        var downloads = new DownloadService(policy: new DownloadPolicy
+        {
+            AttemptsPerSource = 1,
+            MinimumBytesPerSecond = 0,
+            RetryDelay = TimeSpan.Zero,
+            SlowSpeedWindow = TimeSpan.FromSeconds(1),
+        });
+        await downloads.DownloadFromSourcesAsync(
+            [new Uri("https://example.com/")],
+            destination,
+            ct: CancellationToken.None);
+        Test.True(File.Exists(destination) && new FileInfo(destination).Length > 0,
+            "Native HTTPS download did not write the response body");
     }
 }

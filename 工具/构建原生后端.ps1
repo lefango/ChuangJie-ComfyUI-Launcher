@@ -161,6 +161,19 @@ try {
         throw "windeployqt 未部署 Qt6Network.dll：$qtNetwork"
     }
 
+    $tlsPluginName = if ($Configuration -eq 'Debug') { 'qschannelbackendd.dll' } else { 'qschannelbackend.dll' }
+    $tlsPluginSource = Join-Path $qtRoot (Join-Path 'plugins\tls' $tlsPluginName)
+    if (!(Test-Path -LiteralPath $tlsPluginSource -PathType Leaf)) {
+        throw "Qt 安装缺少 Windows Schannel TLS 插件：$tlsPluginSource"
+    }
+    $tlsPluginDirectory = Join-Path $output 'tls'
+    New-Item -ItemType Directory -Path $tlsPluginDirectory -Force | Out-Null
+    $tlsPlugin = Join-Path $tlsPluginDirectory $tlsPluginName
+    Copy-Item -LiteralPath $tlsPluginSource -Destination $tlsPlugin -Force
+    if (!(Test-Path -LiteralPath $tlsPlugin -PathType Leaf)) {
+        throw "Windows Schannel TLS 插件未部署：$tlsPlugin"
+    }
+
     $runtimeFiles = @(
         'msvcp140.dll',
         'msvcp140_1.dll',
@@ -196,6 +209,7 @@ try {
         NativeDll = $nativeDll
         QtCore = $qtCore
         QtNetwork = $qtNetwork
+        TlsPlugin = $tlsPlugin
         VcRuntimeFiles = $runtimeFiles
         QtLicense = $licensePath
     } | ConvertTo-Json -Compress

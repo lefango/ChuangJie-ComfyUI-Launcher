@@ -1,6 +1,7 @@
 #include "chuangjie_launcher_native.h"
 #include "launch_service.h"
 #include "process_runner.h"
+#include "network_transport.hpp"
 
 #if defined(CJ_NATIVE_HAS_CONFIG_SCHEMA)
 #    include "config_schema.hpp"
@@ -208,6 +209,9 @@ QJsonObject invokeRequest(const char* request)
             QStringLiteral("launch.logs"),
             QStringLiteral("launch.stop"),
             QStringLiteral("launch.release"),
+            QStringLiteral("network.download"),
+            QStringLiteral("network.download.progress"),
+            QStringLiteral("network.download.cancel"),
         };
 #if defined(CJ_NATIVE_HAS_CONFIG_SCHEMA)
         operations.append(QStringLiteral("config.schema.load"));
@@ -251,6 +255,15 @@ QJsonObject invokeRequest(const char* request)
     }
     if (operation == QStringLiteral("launch.release")) {
         return cj::launch::release(requestObject);
+    }
+    if (operation == QStringLiteral("network.download")) {
+        return cj::network::download(requestObject);
+    }
+    if (operation == QStringLiteral("network.download.progress")) {
+        return cj::network::downloadProgress(requestObject);
+    }
+    if (operation == QStringLiteral("network.download.cancel")) {
+        return cj::network::cancelDownload(requestObject);
     }
 #if defined(CJ_NATIVE_HAS_CONFIG_SCHEMA)
     if (operation == QStringLiteral("config.schema.load")) {

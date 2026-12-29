@@ -378,13 +378,10 @@ public sealed class ComponentEnvironmentService(IProcessRunner runner,string ins
             {log?.Invoke("跳过不可复用的私有工具："+ex.Message);}
         }
         var downloadDirectory=NewDirectory(LauncherPaths.DownloadsRoot(root),"component-");var archive=Path.Combine(downloadDirectory,"package.zip");
-        using var handler=client==null?new HttpClientHandler():null;
-        if(handler!=null&&!string.IsNullOrWhiteSpace(network.ProxyAddress))handler.Proxy=new WebProxy(network.ProxyAddress);
-        using var owned=handler!=null?new HttpClient(handler){Timeout=Timeout.InfiniteTimeSpan}:null;
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
-            await new DownloadService(client??owned!,network:network).DownloadAsync(new Uri(option.DownloadUrl!),archive,progress,option.Sha256,timeout.Token);
+            await new DownloadService(client,network:network).DownloadAsync(new Uri(option.DownloadUrl!),archive,progress,option.Sha256,timeout.Token);
             if(option.Sha512!=null&&!string.Equals(await Hash(archive,true,timeout.Token),Sha512Hex(option.Sha512),StringComparison.Ordinal))throw new InvalidDataException("SHA-512 校验失败");
         }
         catch(OperationCanceledException)when(!ct.IsCancellationRequested){throw new TimeoutException("组件下载超时，原工具未修改");}

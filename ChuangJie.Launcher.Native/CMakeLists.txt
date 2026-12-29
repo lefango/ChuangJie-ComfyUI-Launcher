@@ -18,6 +18,8 @@ add_library(ChuangJie.Launcher.Native SHARED
     "${CJ_NATIVE_SOURCE_DIR}/launch_service.h"
     "${CJ_NATIVE_SOURCE_DIR}/process_runner.cpp"
     "${CJ_NATIVE_SOURCE_DIR}/process_runner.h"
+    "${CJ_NATIVE_SOURCE_DIR}/network_transport.cpp"
+    "${CJ_NATIVE_SOURCE_DIR}/network_transport.hpp"
 )
 
 if(EXISTS "${CJ_NATIVE_SOURCE_DIR}/config_schema.cpp"

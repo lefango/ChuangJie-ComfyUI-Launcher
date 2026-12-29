@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include <QJsonObject>
 #include <QNetworkProxy>
 #include <QString>
 #include <QStringList>
@@ -11,6 +12,13 @@
 #include <optional>
 
 namespace cj::network {
+
+// C ABI operations used by the managed download adapter. download() is
+// synchronous so its caller owns the invocation lifetime. The progress and
+// cancellation operations can run concurrently from another ABI call.
+QJsonObject download(const QJsonObject& request);
+QJsonObject downloadProgress(const QJsonObject& request);
+QJsonObject cancelDownload(const QJsonObject& request);
 
 struct Source {
     QString key;
@@ -27,6 +35,8 @@ struct DownloadPolicy {
     std::chrono::milliseconds retryDelay{2'000};
     std::chrono::milliseconds maxRetryDelay{30'000};
     int maxConsecutiveTlsFailures = 5;
+    qint64 minimumBytesPerSecond = 16 * 1024;
+    std::chrono::milliseconds slowSpeedWindow{20'000};
 };
 
 struct DownloadResult {

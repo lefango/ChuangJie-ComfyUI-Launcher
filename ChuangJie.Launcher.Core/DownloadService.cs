@@ -34,8 +34,20 @@ public sealed class DownloadService(HttpClient? client=null,DownloadPolicy? poli
             throw new ArgumentOutOfRangeException(nameof(policy));
         var candidates=sources.Distinct().ToArray();
         ct.ThrowIfCancellationRequested();destination=Path.GetFullPath(destination);Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        if(client is null && NativeLauncherBackend.SupportsOperation("network.download"))
+        {
+            await NativeLauncherBackend.DownloadAsync(
+                candidates,
+                destination,
+                expectedSha256,
+                network?.ProxyAddress,
+                options,
+                progress,
+                ct);
+            return;
+        }
         var temp=destination+"."+Guid.NewGuid().ToString("N")+".part";
-        using var owned=client==null?new HttpClient(new SocketsHttpHandler{ConnectTimeout=TimeSpan.FromSeconds(30)}){Timeout=Timeout.InfiniteTimeSpan}:null;
+        using var owned=client==null?CreateOwnedClient(network):null;
         var http=client??owned!;EntityTagHeaderValue? etag=null;DateTimeOffset? modified=null;long? total=null;Uri? previous=null;
         try
         {
@@ -158,6 +170,17 @@ public sealed class DownloadService(HttpClient? client=null,DownloadPolicy? poli
             }
         }
         finally{if(File.Exists(temp))File.Delete(temp);}
+    }
+
+    private static HttpClient CreateOwnedClient(NetworkSettings? network)
+    {
+        var handler=new SocketsHttpHandler{ConnectTimeout=TimeSpan.FromSeconds(30)};
+        if(!string.IsNullOrWhiteSpace(network?.ProxyAddress))
+        {
+            handler.Proxy=new WebProxy(network.ProxyAddress);
+            handler.UseProxy=true;
+        }
+        return new HttpClient(handler){Timeout=Timeout.InfiniteTimeSpan};
     }
 
     private static async Task<HttpResponseMessage> Send(HttpClient http,HttpRequestMessage request,TimeSpan timeout,CancellationToken ct)

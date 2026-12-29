@@ -157,7 +157,7 @@ public sealed class SageAttentionService(IProcessRunner runner,string root,HttpC
                 deadline.Token.ThrowIfCancellationRequested();var destination=Path.Combine(downloads,wheel.Name);
                 deadline.CancelAfter(Timeout.InfiniteTimeSpan);
                 log?.Invoke("下载并校验 "+wheel.Name);
-                await new DownloadService(http,network:n).DownloadAsync(new Uri(wheel.Url),destination,progress,wheel.Sha256,ct);localWheels.Add(destination);
+                await new DownloadService(client,network:n).DownloadAsync(new Uri(wheel.Url),destination,progress,wheel.Sha256,ct);localWheels.Add(destination);
             }
             deadline.CancelAfter(TimeSpan.FromMinutes(20));
             var args=new List<string>{"-m","pip","install","--disable-pip-version-check","--no-input","--no-deps","--no-index","--no-compile","--target",overlay};args.AddRange(localWheels);

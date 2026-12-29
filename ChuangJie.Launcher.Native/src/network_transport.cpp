@@ -1,6 +1,8 @@
 #include "network_transport.hpp"
 
 #include <QCoreApplication>
+#include <QThread>
+#include <QJsonArray>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QEventLoop>
@@ -10,6 +12,8 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QSaveFile>
+#include <QScopeGuard>
+#include <QSslSocket>
 #include <QTemporaryFile>
 #include <QTimer>
 #include <QElapsedTimer>
@@ -18,7 +22,10 @@
 #include <QRegularExpression>
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
+#include <memory>
+#include <mutex>
 
 namespace cj::network {
 namespace {
@@ -239,6 +246,7 @@ DownloadResult DownloadService::download(
         return fail(ErrorKind::Cancelled);
     if (sources.isEmpty() || policy.attemptsPerSource < 1 || policy.maxTotalAttempts < 1
         || policy.idleTimeout.count() <= 0 || policy.retryDelay.count() < 0
+        || policy.minimumBytesPerSecond < 0 || policy.slowSpeedWindow.count() <= 0
         || policy.maxRetryDelay.count() < 0 || policy.maxConsecutiveTlsFailures < 1)
         return fail(ErrorKind::InvalidInput);
     if (!expectedSha256.isEmpty()
@@ -364,10 +372,13 @@ DownloadResult DownloadService::download(
             bool wasCancelled = false;
             bool ioFailure = false;
             bool invalidResponse = false;
+            bool slowSpeedTriggered = false;
             bool headersPrepared = false;
             int status = 0;
             qint64 received = offset;
             std::optional<qint64> responseTotal;
+            QElapsedTimer speedWindow;
+            qint64 speedWindowBytes = 0;
 
             const auto resetIdleTimer = [&] {
                 idleTimer.start(timerMilliseconds(policy.idleTimeout));
@@ -462,6 +473,20 @@ DownloadResult DownloadService::download(
                 }
                 received += data.size();
                 resetIdleTimer();
+                if (sourceIndex + 1 < candidates.size() && policy.minimumBytesPerSecond > 0) {
+                    if (!speedWindow.isValid()) speedWindow.start();
+                    speedWindowBytes += data.size();
+                    if (speedWindow.elapsed() >= policy.slowSpeedWindow.count()) {
+                        const double rate = speedWindowBytes * 1000.0 / speedWindow.elapsed();
+                        if (rate < policy.minimumBytesPerSecond) {
+                            slowSpeedTriggered = true;
+                            reply->abort();
+                            return;
+                        }
+                        speedWindow.restart();
+                        speedWindowBytes = 0;
+                    }
+                }
                 if (progress)
                     progress(received, responseTotal);
             };
@@ -510,7 +535,10 @@ DownloadResult DownloadService::download(
                 return fail(ErrorKind::Cancelled);
             if (ioFailure)
                 return fail(ErrorKind::Io);
-            if (invalidResponse) {
+            if (slowSpeedTriggered) {
+                lastError = ErrorKind::Network;
+                retrySameSource = false;
+            } else if (invalidResponse) {
                 lastError = ErrorKind::Protocol;
                 if (!resetPart(part))
                     return fail(ErrorKind::Io);
@@ -1219,6 +1247,230 @@ bool NetworkCommandRunner::isTransportFailure(const QString& diagnostic)
     return std::any_of(markers.cbegin(), markers.cend(), [&](const QString& marker) {
         return lower.contains(marker);
     });
+}
+
+namespace {
+struct AbiDownloadState {
+    std::atomic_bool cancelRequested = false;
+    std::mutex mutex;
+    qint64 bytes = 0;
+    std::optional<qint64> totalBytes;
+};
+
+std::mutex abiDownloadRegistryMutex;
+std::timed_mutex abiDownloadExecutionMutex;
+QHash<QString, std::shared_ptr<AbiDownloadState>> abiDownloads;
+
+QJsonObject abiError(const QString& code, const QString& message)
+{
+    return {{QStringLiteral("ok"), false}, {QStringLiteral("code"), code}, {QStringLiteral("message"), message}};
+}
+
+QString errorName(ErrorKind error)
+{
+    switch (error) {
+    case ErrorKind::None: return QStringLiteral("none");
+    case ErrorKind::InvalidInput: return QStringLiteral("invalid_input");
+    case ErrorKind::ProxyConfiguration: return QStringLiteral("proxy_configuration");
+    case ErrorKind::Network: return QStringLiteral("network");
+    case ErrorKind::Timeout: return QStringLiteral("timeout");
+    case ErrorKind::Tls: return QStringLiteral("tls");
+    case ErrorKind::Http: return QStringLiteral("http");
+    case ErrorKind::Protocol: return QStringLiteral("protocol");
+    case ErrorKind::Integrity: return QStringLiteral("integrity");
+    case ErrorKind::Io: return QStringLiteral("io");
+    case ErrorKind::Cancelled: return QStringLiteral("cancelled");
+    case ErrorKind::RetryExhausted: return QStringLiteral("retry_exhausted");
+    }
+    return QStringLiteral("network");
+}
+
+bool requiredInteger(const QJsonObject& request, const QString& name, int minimum, int* output)
+{
+    const QJsonValue value = request.value(name);
+    if (!value.isDouble() || value.toInteger(-1) < minimum || value.toInteger(-1) > std::numeric_limits<int>::max())
+        return false;
+    *output = static_cast<int>(value.toInteger());
+    return true;
+}
+}
+
+QJsonObject download(const QJsonObject& request)
+{
+    const QJsonValue idValue = request.value(QStringLiteral("operationId"));
+    const QJsonValue sourcesValue = request.value(QStringLiteral("sources"));
+    const QJsonValue destinationValue = request.value(QStringLiteral("destination"));
+    const QJsonValue hashValue = request.value(QStringLiteral("expectedSha256"));
+    if (!idValue.isString() || idValue.toString().isEmpty() || !sourcesValue.isArray()
+        || !destinationValue.isString()
+        || (!hashValue.isUndefined() && !hashValue.isNull() && !hashValue.isString()))
+        return abiError(QStringLiteral("invalid_arguments"), QStringLiteral("download request fields are invalid"));
+
+    QVector<QUrl> sources;
+    const QJsonArray inputSources = sourcesValue.toArray();
+    for (const QJsonValue& value : inputSources) {
+        if (!value.isString()) return abiError(QStringLiteral("invalid_arguments"), QStringLiteral("sources must contain URL strings"));
+        sources.append(QUrl::fromEncoded(value.toString().toUtf8()));
+    }
+
+    DownloadPolicy policy;
+    int integer = 0;
+    if (request.contains(QStringLiteral("attemptsPerSource"))) {
+        if (!requiredInteger(request, QStringLiteral("attemptsPerSource"), 1, &integer))
+            return abiError(QStringLiteral("invalid_arguments"), QStringLiteral("attemptsPerSource is invalid"));
+        policy.attemptsPerSource = integer;
+    }
+    if (request.contains(QStringLiteral("maxTotalAttempts"))) {
+        if (!requiredInteger(request, QStringLiteral("maxTotalAttempts"), 1, &integer))
+            return abiError(QStringLiteral("invalid_arguments"), QStringLiteral("maxTotalAttempts is invalid"));
+        policy.maxTotalAttempts = integer;
+    } else {
+        policy.maxTotalAttempts = std::numeric_limits<int>::max();
+    }
+    if (request.contains(QStringLiteral("idleTimeoutMs"))) {
+        if (!requiredInteger(request, QStringLiteral("idleTimeoutMs"), 1, &integer))
+            return abiError(QStringLiteral("invalid_arguments"), QStringLiteral("idleTimeoutMs is invalid"));
+        policy.idleTimeout = std::chrono::milliseconds(integer);
+    }
+    if (request.contains(QStringLiteral("retryDelayMs"))) {
+        if (!requiredInteger(request, QStringLiteral("retryDelayMs"), 0, &integer))
+            return abiError(QStringLiteral("invalid_arguments"), QStringLiteral("retryDelayMs is invalid"));
+        policy.retryDelay = std::chrono::milliseconds(integer);
+    }
+    if (request.contains(QStringLiteral("maxRetryDelayMs"))) {
+        if (!requiredInteger(request, QStringLiteral("maxRetryDelayMs"), 0, &integer))
+            return abiError(QStringLiteral("invalid_arguments"), QStringLiteral("maxRetryDelayMs is invalid"));
+        policy.maxRetryDelay = std::chrono::milliseconds(integer);
+    }
+    if (request.contains(QStringLiteral("maxConsecutiveTlsFailures"))) {
+        if (!requiredInteger(request, QStringLiteral("maxConsecutiveTlsFailures"), 1, &integer))
+            return abiError(QStringLiteral("invalid_arguments"), QStringLiteral("maxConsecutiveTlsFailures is invalid"));
+        policy.maxConsecutiveTlsFailures = integer;
+    }
+    if (request.contains(QStringLiteral("minimumBytesPerSecond"))) {
+        const auto value = request.value(QStringLiteral("minimumBytesPerSecond"));
+        if (!value.isDouble() || value.toInteger(-1) < 0)
+            return abiError(QStringLiteral("invalid_arguments"), QStringLiteral("minimumBytesPerSecond is invalid"));
+        policy.minimumBytesPerSecond = value.toInteger();
+    }
+    if (request.contains(QStringLiteral("slowSpeedWindowMs"))) {
+        if (!requiredInteger(request, QStringLiteral("slowSpeedWindowMs"), 1, &integer))
+            return abiError(QStringLiteral("invalid_arguments"), QStringLiteral("slowSpeedWindowMs is invalid"));
+        policy.slowSpeedWindow = std::chrono::milliseconds(integer);
+    }
+
+    QNetworkProxy proxy(QNetworkProxy::DefaultProxy);
+    const QJsonValue proxyValue = request.value(QStringLiteral("proxyAddress"));
+    if (!proxyValue.isUndefined() && !proxyValue.isString())
+        return abiError(QStringLiteral("invalid_arguments"), QStringLiteral("proxyAddress must be a string"));
+    if (!proxyValue.toString().trimmed().isEmpty()) {
+        QString safeError;
+        if (!MirrorRouter::parseProxy(proxyValue.toString(), &proxy, &safeError))
+            return abiError(QStringLiteral("proxy_configuration"), safeError);
+    }
+
+    const QString operationId = idValue.toString();
+    auto state = std::make_shared<AbiDownloadState>();
+    {
+        std::lock_guard lock(abiDownloadRegistryMutex);
+        if (abiDownloads.contains(operationId))
+            return abiError(QStringLiteral("operation_in_progress"), QStringLiteral("operationId is already running"));
+        abiDownloads.insert(operationId, state);
+    }
+    const auto release = qScopeGuard([&] {
+        std::lock_guard lock(abiDownloadRegistryMutex);
+        abiDownloads.remove(operationId);
+    });
+
+    const auto cancelled = [state] { return state->cancelRequested.load(std::memory_order_relaxed); };
+    DownloadResult result;
+    {
+        std::unique_lock executionLock(abiDownloadExecutionMutex, std::defer_lock);
+        // The managed host borrows the process-wide Qt application during a transfer.
+        while (!cancelled() && !executionLock.try_lock_for(std::chrono::milliseconds(40))) {
+        }
+        const auto runDownload = [&] {
+            result = DownloadService::download(sources, destinationValue.toString(), hashValue.toString().toLatin1(), proxy, policy,
+                [state](qint64 bytes, std::optional<qint64> total) {
+                    std::lock_guard lock(state->mutex);
+                    state->bytes = bytes;
+                    state->totalBytes = total;
+                }, cancelled);
+        };
+        if (cancelled()) {
+            result.error = ErrorKind::Cancelled;
+            result.message = QStringLiteral("Download cancelled.");
+        } else if (QCoreApplication::instance() != nullptr
+            && QCoreApplication::instance()->thread() != QThread::currentThread()) {
+            return abiError(QStringLiteral("thread_affinity"), QStringLiteral("Native download must run on its Qt application thread"));
+        } else if (QCoreApplication::instance() == nullptr) {
+            int argc = 1;
+            char applicationName[] = "ChuangJie.Launcher.Native";
+            char* argv[] = {applicationName, nullptr};
+            QCoreApplication application(argc, argv);
+#if defined(_WIN32)
+            const bool needsTls = std::any_of(sources.cbegin(), sources.cend(), [](const QUrl& source) {
+                return source.scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) == 0;
+            });
+            if (needsTls && (!QSslSocket::availableBackends().contains(QStringLiteral("schannel"))
+                || !QSslSocket::setActiveBackend(QStringLiteral("schannel")))) {
+                return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("operationId"), operationId},
+                    {QStringLiteral("succeeded"), false}, {QStringLiteral("errorKind"), QStringLiteral("tls_backend_unavailable")},
+                    {QStringLiteral("message"), QStringLiteral("Windows TLS backend is unavailable.")},
+                    {QStringLiteral("sourceIndex"), -1}, {QStringLiteral("attempts"), 0},
+                    {QStringLiteral("bytes"), 0}, {QStringLiteral("totalBytes"), QJsonValue(QJsonValue::Null)}};
+            }
+#endif
+            runDownload();
+        } else {
+            runDownload();
+        }
+    }
+
+    QJsonObject response{
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("operationId"), operationId},
+        {QStringLiteral("succeeded"), result.succeeded()},
+        {QStringLiteral("errorKind"), errorName(result.error)},
+        {QStringLiteral("message"), result.message},
+        {QStringLiteral("sourceIndex"), result.sourceIndex},
+        {QStringLiteral("attempts"), result.attempts},
+        {QStringLiteral("bytes"), result.bytes},
+        {QStringLiteral("totalBytes"), result.totalBytes ? QJsonValue(*result.totalBytes) : QJsonValue(QJsonValue::Null)},
+    };
+    return response;
+}
+
+QJsonObject downloadProgress(const QJsonObject& request)
+{
+    const QJsonValue idValue = request.value(QStringLiteral("operationId"));
+    if (!idValue.isString() || idValue.toString().isEmpty())
+        return abiError(QStringLiteral("invalid_arguments"), QStringLiteral("operationId must be a non-empty string"));
+    std::shared_ptr<AbiDownloadState> state;
+    {
+        std::lock_guard lock(abiDownloadRegistryMutex);
+        state = abiDownloads.value(idValue.toString());
+    }
+    if (!state) return abiError(QStringLiteral("operation_not_found"), QStringLiteral("download operation is not running"));
+    std::lock_guard lock(state->mutex);
+    return {{QStringLiteral("ok"), true}, {QStringLiteral("operationId"), idValue.toString()},
+        {QStringLiteral("bytes"), state->bytes},
+        {QStringLiteral("totalBytes"), state->totalBytes ? QJsonValue(*state->totalBytes) : QJsonValue(QJsonValue::Null)}};
+}
+
+QJsonObject cancelDownload(const QJsonObject& request)
+{
+    const QJsonValue idValue = request.value(QStringLiteral("operationId"));
+    if (!idValue.isString() || idValue.toString().isEmpty())
+        return abiError(QStringLiteral("invalid_arguments"), QStringLiteral("operationId must be a non-empty string"));
+    std::shared_ptr<AbiDownloadState> state;
+    {
+        std::lock_guard lock(abiDownloadRegistryMutex);
+        state = abiDownloads.value(idValue.toString());
+    }
+    if (state) state->cancelRequested.store(true, std::memory_order_relaxed);
+    return {{QStringLiteral("ok"), true}, {QStringLiteral("operationId"), idValue.toString()},
+        {QStringLiteral("cancelRequested"), state != nullptr}};
 }
 
 } // namespace cj::network

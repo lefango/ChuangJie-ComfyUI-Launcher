@@ -106,6 +106,89 @@ internal static class NativeLauncherBackend
         using var response = Invoke(JsonSerializer.Serialize(new { op = "config.save", path, content }));
     }
 
+    internal static async Task DownloadAsync(IReadOnlyList<Uri> sources, string destination, string? expectedSha256,
+        string? proxyAddress, DownloadPolicy policy, IProgress<DownloadProgress>? progress, CancellationToken cancellationToken)
+    {
+        var operationId = Guid.NewGuid().ToString("N");
+        var request = new Dictionary<string, object?>
+        {
+            ["op"] = "network.download", ["operationId"] = operationId,
+            ["sources"] = sources.Select(source => source.AbsoluteUri).ToArray(),
+            ["destination"] = Path.GetFullPath(destination), ["expectedSha256"] = expectedSha256,
+            ["proxyAddress"] = proxyAddress ?? string.Empty, ["attemptsPerSource"] = policy.AttemptsPerSource,
+            ["idleTimeoutMs"] = checked((int)Math.Ceiling(policy.IdleTimeout.TotalMilliseconds)),
+            ["retryDelayMs"] = checked((int)Math.Ceiling(policy.RetryDelay.TotalMilliseconds)),
+            ["maxConsecutiveTlsFailures"] = policy.MaxConsecutiveTlsFailures,
+            ["minimumBytesPerSecond"] = policy.MinimumBytesPerSecond,
+            ["slowSpeedWindowMs"] = checked((int)Math.Ceiling(policy.SlowSpeedWindow.TotalMilliseconds)),
+        };
+
+        var runTask = Task.Run(() => Invoke(JsonSerializer.Serialize(request)));
+        var cancelAcknowledged = false;
+        while (!runTask.IsCompleted)
+        {
+            if (cancellationToken.IsCancellationRequested && !cancelAcknowledged)
+            {
+                try
+                {
+                    using var cancel = Invoke(JsonSerializer.Serialize(new { op = "network.download.cancel", operationId }));
+                    cancelAcknowledged = cancel.RootElement.TryGetProperty("cancelRequested", out var requested)
+                        && requested.ValueKind == JsonValueKind.True;
+                }
+                catch (NativeLauncherException ex) when (ex.Code == "operation_not_found") { }
+            }
+            try
+            {
+                using var response = Invoke(JsonSerializer.Serialize(new { op = "network.download.progress", operationId }));
+                progress?.Report(new DownloadProgress(ReadInt64(response.RootElement, "bytes"), ReadNullableInt64(response.RootElement, "totalBytes")));
+            }
+            catch (NativeLauncherException ex) when (ex.Code == "operation_not_found") { }
+            catch (Exception) when (runTask.IsCompleted) { }
+
+            var pollInterval = cancellationToken.IsCancellationRequested && !cancelAcknowledged
+                ? TimeSpan.FromMilliseconds(5)
+                : TimeSpan.FromMilliseconds(40);
+            try { await runTask.WaitAsync(pollInterval); }
+            catch (TimeoutException) { }
+        }
+
+        using var result = await runTask;
+        var root = result.RootElement;
+        var kind = ReadString(root, "errorKind");
+        if (cancellationToken.IsCancellationRequested || kind == "cancelled")
+            throw new OperationCanceledException("下载已取消。", cancellationToken);
+        if (ReadBoolean(root, "succeeded"))
+        {
+            progress?.Report(new DownloadProgress(ReadInt64(root, "bytes"), ReadNullableInt64(root, "totalBytes")));
+            return;
+        }
+        var message = ReadString(root, "message");
+        switch (kind)
+        {
+            case "invalid_input": throw new ArgumentException(message);
+            case "proxy_configuration": throw new ArgumentException(message, "network");
+            case "integrity": throw new InvalidDataException("SHA-256 校验失败，原文件未替换。");
+            case "io": throw new IOException(message);
+            default: throw new HttpRequestException(message);
+        }
+    }
+
+    private static long? ReadNullableInt64(JsonElement root, string propertyName)
+    {
+        if (!root.TryGetProperty(propertyName, out var property) || property.ValueKind == JsonValueKind.Null) return null;
+        if (property.ValueKind != JsonValueKind.Number || !property.TryGetInt64(out var value))
+            throw new InvalidOperationException($"Native 响应的 {propertyName} 字段无效。");
+        return value;
+    }
+
+    private static bool ReadBoolean(JsonElement root, string propertyName)
+    {
+        if (!root.TryGetProperty(propertyName, out var property)
+            || property.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            throw new InvalidOperationException($"Native 响应缺少有效的 {propertyName} 字段。");
+        return property.GetBoolean();
+    }
+
     internal static NativeLaunchStatus LaunchStart(
         string executable,
         IReadOnlyList<string> arguments,

@@ -23,4 +23,4 @@ include/chuangjie_launcher_native.h 定义 ABI v1。请求和响应使用 UTF-8 
 
 CMake 工程可独立构建。配置阶段需要 Qt 6.12.1 的 MSVC x64 Qt Core 和 Qt Network、CMake、Ninja 及 MSVC x64 构建环境。启用 `BUILD_TESTING` 时，配置和构建测试还需要 .NET 10 SDK。CTest 会构建 `tests/process_fixture` 并运行 Native 测试。短命令 fixture 覆盖 argv、工作目录、环境变量、双路输出、退出码和超时。长进程 fixture 覆盖启动、HTTP 就绪、日志读取、停止进程树、就绪超时和异常退出。生产部署脚本关闭 CTest，不需要 .NET SDK。操作字段与托管兼容行为详见 [进程接口契约](../文档/p1-process-interface.md)。
 
-运行时载荷应带有 Qt6Core.dll、Qt6Network.dll、msvcp140.dll、msvcp140_1.dll、vcruntime140.dll、vcruntime140_1.dll 和本目录的 Qt-LICENSE.txt。Visual C++ 运行时 DLL 随应用部署，安装程序不执行 VC++ Redistributable 安装程序，也不进行机器级运行库安装。
+运行时载荷应带有 Qt6Core.dll、Qt6Network.dll、tls/qschannelbackend.dll、msvcp140.dll、msvcp140_1.dll、vcruntime140.dll、vcruntime140_1.dll 和本目录的 Qt-LICENSE.txt。Qt TLS backend 插件放在应用目录下的 `tls` 子目录中，Visual C++ 运行时 DLL 随应用部署，安装程序不执行 VC++ Redistributable 安装程序，也不进行机器级运行库安装。
