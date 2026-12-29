@@ -10,6 +10,7 @@ internal static class NativeLauncherBackend
     private const string LibraryFileName = "ChuangJie.Launcher.Native.dll";
     private static readonly object Sync = new();
     private static NativeBinding? binding;
+    private static IReadOnlySet<string>? supportedOperations;
 
     internal static string LibraryPath => Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, LibraryFileName));
 
@@ -24,6 +25,55 @@ internal static class NativeLauncherBackend
     }
 
     internal static void EnsureAvailable() => _ = GetBinding();
+
+    internal static bool SupportsOperation(string operation)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(operation);
+        lock (Sync)
+        {
+            if (supportedOperations is not null)
+                return supportedOperations.Contains(operation);
+
+            if (!File.Exists(LibraryPath))
+                return false;
+
+            try
+            {
+                _ = GetBinding();
+            }
+            catch
+            {
+                return false;
+            }
+
+            try
+            {
+                using var response = Invoke(JsonSerializer.Serialize(new { op = "capabilities" }));
+                var root = response.RootElement;
+                if (!root.TryGetProperty("operations", out var property) || property.ValueKind != JsonValueKind.Array)
+                    throw new InvalidOperationException("Native capabilities 响应缺少 operations 字段。");
+                var names = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var item in property.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.String)
+                        throw new InvalidOperationException("Native capabilities 的 operations 含有非字符串值。");
+                    names.Add(item.GetString() ?? string.Empty);
+                }
+                supportedOperations = names;
+            }
+            catch (NativeLauncherException ex) when (ex.Code == "invalid_operation")
+            {
+                // Older ABI v1 builds do not expose capability discovery, but retain the original operations.
+                supportedOperations = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    "config.read",
+                    "config.save",
+                    "process.prepare",
+                };
+            }
+            return supportedOperations.Contains(operation);
+        }
+    }
 
     internal static NativeProcessPreparation PrepareProcess(IReadOnlyList<string> arguments, IReadOnlyDictionary<string, string?>? environment)
     {
@@ -56,7 +106,114 @@ internal static class NativeLauncherBackend
         using var response = Invoke(JsonSerializer.Serialize(new { op = "config.save", path, content }));
     }
 
-    private static JsonDocument Invoke(string request)
+    internal static NativeLaunchStatus LaunchStart(
+        string executable,
+        IReadOnlyList<string> arguments,
+        string workingDirectory,
+        IReadOnlyDictionary<string, string?> environment,
+        string host,
+        int port,
+        int readyTimeoutMs)
+    {
+        using var response = Invoke(JsonSerializer.Serialize(new
+        {
+            op = "launch.start",
+            executable,
+            arguments,
+            workingDirectory,
+            environment,
+            host,
+            port,
+            readyTimeoutMs,
+        }));
+        return ReadLaunchStatus(response.RootElement);
+    }
+
+    internal static NativeLaunchStatus LaunchStatus(string sessionId)
+    {
+        using var response = Invoke(JsonSerializer.Serialize(new { op = "launch.status", sessionId }));
+        return ReadLaunchStatus(response.RootElement);
+    }
+
+    internal static NativeLaunchLogBatch LaunchLogs(string sessionId, long cursor)
+    {
+        using var response = Invoke(JsonSerializer.Serialize(new { op = "launch.logs", sessionId, cursor }));
+        var root = response.RootElement;
+        var nextCursor = ReadInt64(root, "cursor");
+        if (!root.TryGetProperty("entries", out var entries) || entries.ValueKind != JsonValueKind.Array)
+            throw new InvalidOperationException("Native launch.logs 响应缺少 entries 字段。");
+        var result = new List<NativeLaunchLogEntry>(entries.GetArrayLength());
+        foreach (var entry in entries.EnumerateArray())
+        {
+            result.Add(new NativeLaunchLogEntry(
+                ReadInt64(entry, "cursor"),
+                ReadString(entry, "stream"),
+                ReadString(entry, "text")));
+        }
+        var truncated = root.TryGetProperty("truncated", out var truncatedValue)
+            && truncatedValue.ValueKind == JsonValueKind.True;
+        return new NativeLaunchLogBatch(nextCursor, result, truncated);
+    }
+
+    internal static NativeLaunchStatus LaunchStop(string sessionId)
+    {
+        using var response = Invoke(JsonSerializer.Serialize(new { op = "launch.stop", sessionId }));
+        return ReadLaunchStatus(response.RootElement);
+    }
+
+    internal static void LaunchRelease(string sessionId)
+    {
+        using var response = Invoke(JsonSerializer.Serialize(new { op = "launch.release", sessionId }));
+    }
+
+    private static NativeLaunchStatus ReadLaunchStatus(JsonElement root)
+    {
+        var addressText = ReadString(root, "address");
+        Uri? address = Uri.TryCreate(addressText, UriKind.Absolute, out var parsedAddress) ? parsedAddress : null;
+        return new NativeLaunchStatus(
+            ReadString(root, "sessionId"),
+            ReadString(root, "state"),
+            ReadNullableInt32(root, "pid"),
+            address,
+            ReadNullableInt32(root, "exitCode"),
+            ReadNullableString(root, "errorCode"),
+            ReadNullableString(root, "errorMessage"));
+    }
+
+    private static long ReadInt64(JsonElement root, string propertyName)
+    {
+        if (!root.TryGetProperty(propertyName, out var property) || property.ValueKind != JsonValueKind.Number ||
+            !property.TryGetInt64(out var value))
+            throw new InvalidOperationException($"Native launch 响应缺少有效的 {propertyName} 字段。");
+        return value;
+    }
+
+    private static int? ReadNullableInt32(JsonElement root, string propertyName)
+    {
+        if (!root.TryGetProperty(propertyName, out var property) || property.ValueKind == JsonValueKind.Null)
+            return null;
+        if (property.ValueKind != JsonValueKind.Number || !property.TryGetInt32(out var value))
+            throw new InvalidOperationException($"Native launch 响应的 {propertyName} 字段无效。");
+        return value;
+    }
+
+    private static string? ReadNullableString(JsonElement root, string propertyName)
+    {
+        if (!root.TryGetProperty(propertyName, out var property) || property.ValueKind == JsonValueKind.Null)
+            return null;
+        if (property.ValueKind != JsonValueKind.String)
+            throw new InvalidOperationException($"Native launch 响应的 {propertyName} 字段无效。");
+        return property.GetString();
+    }
+
+    private static string ReadString(JsonElement root, string propertyName)
+    {
+        if (!root.TryGetProperty(propertyName, out var property) || property.ValueKind != JsonValueKind.String)
+            throw new InvalidOperationException($"Native launch 响应缺少有效的 {propertyName} 字段。");
+        return property.GetString() ?? string.Empty;
+    }
+
+    internal static JsonDocument Invoke(string request)
     {
         var native = GetBinding();
         var requestBytes = Encoding.UTF8.GetBytes(request + "\0");
@@ -152,6 +309,16 @@ internal static class NativeLauncherBackend
 
 internal sealed record NativeProcessPreparation(IReadOnlyList<string> Arguments, IReadOnlyDictionary<string, string?> Environment, bool PipInstall);
 internal sealed record NativeConfigRead(bool Exists, string? Content);
+internal sealed record NativeLaunchStatus(
+    string SessionId,
+    string State,
+    int? ProcessId,
+    Uri? Address,
+    int? ExitCode,
+    string? ErrorCode,
+    string? ErrorMessage);
+internal sealed record NativeLaunchLogEntry(long Cursor, string Stream, string Text);
+internal sealed record NativeLaunchLogBatch(long Cursor, IReadOnlyList<NativeLaunchLogEntry> Entries, bool Truncated);
 internal sealed class NativeLauncherException(string code, string message) : InvalidOperationException($"Native 后端错误 [{code}]：{message}")
 {
     internal string Code { get; } = code;

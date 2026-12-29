@@ -1,4 +1,10 @@
 #include "chuangjie_launcher_native.h"
+#include "launch_service.h"
+#include "process_runner.h"
+
+#if defined(CJ_NATIVE_HAS_CONFIG_SCHEMA)
+#    include "config_schema.hpp"
+#endif
 
 #include <QDir>
 #include <QFile>
@@ -170,100 +176,6 @@ QJsonObject saveConfig(const QJsonObject& request)
     return successResponse();
 }
 
-struct EnvironmentEntry {
-    QString name;
-    QString value;
-};
-
-int findEnvironmentEntry(const QList<EnvironmentEntry>& entries, const QString& name)
-{
-    for (int i = 0; i < entries.size(); ++i) {
-        if (entries.at(i).name.compare(name, Qt::CaseInsensitive) == 0) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-QJsonObject prepareProcess(const QJsonObject& request)
-{
-    const QJsonValue argumentsValue = request.value(QStringLiteral("arguments"));
-    if (!argumentsValue.isArray()) {
-        return errorResponse(QStringLiteral("invalid_arguments"), QStringLiteral("arguments must be an array"));
-    }
-
-    QStringList arguments;
-    const QJsonArray argumentsArray = argumentsValue.toArray();
-    arguments.reserve(argumentsArray.size());
-    for (const QJsonValue& value : argumentsArray) {
-        if (!value.isString()) {
-            return errorResponse(QStringLiteral("invalid_arguments"), QStringLiteral("arguments must contain strings"));
-        }
-        arguments.append(value.toString());
-    }
-
-    const bool pipInstall = arguments.size() >= 3
-        && arguments.at(0) == QStringLiteral("-m")
-        && arguments.at(1) == QStringLiteral("pip")
-        && arguments.at(2) == QStringLiteral("install");
-    if (pipInstall && !arguments.contains(QStringLiteral("--progress-bar"))) {
-        arguments.insert(3, QStringLiteral("--progress-bar"));
-        arguments.insert(4, QStringLiteral("raw"));
-    }
-
-    QList<EnvironmentEntry> environment{
-        {QStringLiteral("PYTHONIOENCODING"), QStringLiteral("utf-8")},
-        {QStringLiteral("PYTHONUNBUFFERED"), QStringLiteral("1")},
-        {QStringLiteral("PYTHONDONTWRITEBYTECODE"), QStringLiteral("1")},
-    };
-
-    const QJsonValue environmentValue = request.value(QStringLiteral("environment"));
-    if (!environmentValue.isUndefined()) {
-        if (!environmentValue.isObject()) {
-            return errorResponse(QStringLiteral("invalid_environment"), QStringLiteral("environment must be an object"));
-        }
-        const QJsonObject inputEnvironment = environmentValue.toObject();
-        for (auto it = inputEnvironment.constBegin(); it != inputEnvironment.constEnd(); ++it) {
-            const QString name = it.key();
-            if (name.isEmpty()) {
-                return errorResponse(QStringLiteral("invalid_environment"), QStringLiteral("environment names must not be empty"));
-            }
-            const QJsonValue value = it.value();
-            const int existing = findEnvironmentEntry(environment, name);
-            if (value.isNull()) {
-                if (existing >= 0) {
-                    environment.removeAt(existing);
-                }
-                continue;
-            }
-            if (!value.isString()) {
-                return errorResponse(QStringLiteral("invalid_environment"), QStringLiteral("environment values must be strings or null"));
-            }
-            if (existing >= 0) {
-                environment[existing].value = value.toString();
-            } else {
-                environment.append({name, value.toString()});
-            }
-        }
-    }
-
-    QJsonArray outputArguments;
-    for (const QString& argument : arguments) {
-        outputArguments.append(argument);
-    }
-    QJsonObject outputEnvironment;
-    for (const EnvironmentEntry& entry : environment) {
-        outputEnvironment.insert(entry.name, entry.value);
-    }
-
-    return QJsonObject{
-        {QStringLiteral("ok"), true},
-        {QStringLiteral("arguments"), outputArguments},
-        {QStringLiteral("environment"), outputEnvironment},
-        {QStringLiteral("pipInstall"), pipInstall},
-    };
-}
-
 QJsonObject invokeRequest(const char* request)
 {
     if (request == nullptr) {
@@ -283,6 +195,30 @@ QJsonObject invokeRequest(const char* request)
     }
 
     const QString operation = operationValue.toString();
+    if (operation == QStringLiteral("capabilities")) {
+        QJsonArray operations{
+            QStringLiteral("config.read"),
+            QStringLiteral("config.save"),
+            QStringLiteral("process.prepare"),
+            QStringLiteral("process.run"),
+            QStringLiteral("process.read"),
+            QStringLiteral("process.cancel"),
+            QStringLiteral("launch.start"),
+            QStringLiteral("launch.status"),
+            QStringLiteral("launch.logs"),
+            QStringLiteral("launch.stop"),
+            QStringLiteral("launch.release"),
+        };
+#if defined(CJ_NATIVE_HAS_CONFIG_SCHEMA)
+        operations.append(QStringLiteral("config.schema.load"));
+        operations.append(QStringLiteral("config.schema.save"));
+#endif
+        return QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("abiVersion"), static_cast<int>(kAbiVersion)},
+            {QStringLiteral("operations"), operations},
+        };
+    }
     if (operation == QStringLiteral("config.read")) {
         return readConfig(requestObject);
     }
@@ -290,8 +226,52 @@ QJsonObject invokeRequest(const char* request)
         return saveConfig(requestObject);
     }
     if (operation == QStringLiteral("process.prepare")) {
-        return prepareProcess(requestObject);
+        return cj::process::prepare(requestObject);
     }
+    if (operation == QStringLiteral("process.run")) {
+        return cj::process::run(requestObject);
+    }
+    if (operation == QStringLiteral("process.read")) {
+        return cj::process::read(requestObject);
+    }
+    if (operation == QStringLiteral("process.cancel")) {
+        return cj::process::cancel(requestObject);
+    }
+    if (operation == QStringLiteral("launch.start")) {
+        return cj::launch::start(requestObject);
+    }
+    if (operation == QStringLiteral("launch.status")) {
+        return cj::launch::status(requestObject);
+    }
+    if (operation == QStringLiteral("launch.logs")) {
+        return cj::launch::logs(requestObject);
+    }
+    if (operation == QStringLiteral("launch.stop")) {
+        return cj::launch::stop(requestObject);
+    }
+    if (operation == QStringLiteral("launch.release")) {
+        return cj::launch::release(requestObject);
+    }
+#if defined(CJ_NATIVE_HAS_CONFIG_SCHEMA)
+    if (operation == QStringLiteral("config.schema.load")) {
+        const QJsonValue pathValue = requestObject.value(QStringLiteral("path"));
+        if (!pathValue.isString() || !isAbsolutePath(pathValue.toString())) {
+            return errorResponse(QStringLiteral("invalid_path"), QStringLiteral("path must be an absolute string"));
+        }
+        return cj::config::load(pathValue.toString());
+    }
+    if (operation == QStringLiteral("config.schema.save")) {
+        const QJsonValue pathValue = requestObject.value(QStringLiteral("path"));
+        const QJsonValue settingsValue = requestObject.value(QStringLiteral("settings"));
+        if (!pathValue.isString() || !isAbsolutePath(pathValue.toString())) {
+            return errorResponse(QStringLiteral("invalid_path"), QStringLiteral("path must be an absolute string"));
+        }
+        if (!settingsValue.isObject()) {
+            return errorResponse(QStringLiteral("invalid_settings"), QStringLiteral("settings must be an object"));
+        }
+        return cj::config::save(pathValue.toString(), settingsValue.toObject());
+    }
+#endif
     return errorResponse(QStringLiteral("invalid_operation"), QStringLiteral("unsupported operation"));
 }
 

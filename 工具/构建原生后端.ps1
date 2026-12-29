@@ -122,6 +122,7 @@ try {
         '-B', $buildDirectory,
         '-G', 'Ninja',
         "-DCMAKE_BUILD_TYPE=$Configuration",
+        '-DBUILD_TESTING=OFF',
         ('-DCMAKE_MAKE_PROGRAM=' + $ninja),
         ('-DCMAKE_PREFIX_PATH=' + $qtRoot),
         ('-DCMAKE_INSTALL_PREFIX=' + $output)
@@ -154,6 +155,10 @@ try {
     $qtCore = Join-Path $output 'Qt6Core.dll'
     if (!(Test-Path -LiteralPath $qtCore -PathType Leaf)) {
         throw "windeployqt 未部署 Qt6Core.dll：$qtCore"
+    }
+    $qtNetwork = Join-Path $output 'Qt6Network.dll'
+    if (!(Test-Path -LiteralPath $qtNetwork -PathType Leaf)) {
+        throw "windeployqt 未部署 Qt6Network.dll：$qtNetwork"
     }
 
     $runtimeFiles = @(
@@ -190,6 +195,7 @@ try {
         OutputDirectory = $output
         NativeDll = $nativeDll
         QtCore = $qtCore
+        QtNetwork = $qtNetwork
         VcRuntimeFiles = $runtimeFiles
         QtLicense = $licensePath
     } | ConvertTo-Json -Compress
