@@ -24,6 +24,7 @@
 #include <QThread>
 #include <QUuid>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <optional>
@@ -1480,6 +1481,7 @@ struct OwnershipRecord {
     QStringList createdPaths;
     QStringList directories;
     QHash<QString, QByteArray> files;
+    bool finalized = false;
 };
 
 QMutex ownershipMutex;
@@ -1494,8 +1496,13 @@ QByteArray fileDigest(const QString& path)
     if (!file.open(QIODevice::ReadOnly))
         return {};
     QCryptographicHash hash(QCryptographicHash::Sha256);
-    if (!hash.addData(&file))
-        return {};
+    std::array<char, 256 * 1024> buffer;
+    for (;;) {
+        const qint64 count = file.read(buffer.data(), static_cast<qint64>(buffer.size()));
+        if (count < 0) return {};
+        if (count == 0) break;
+        hash.addData(QByteArrayView(buffer.data(), static_cast<qsizetype>(count)));
+    }
     return hash.result().toHex();
 }
 
@@ -1575,16 +1582,20 @@ void collectOwnedEntries(const QString& root, OwnershipRecord& record)
 
 void finalizeOwnership(const QString& token)
 {
-    QMutexLocker locker(&ownershipMutex);
-    auto found = ownershipRegistry.find(token);
-    if (found == ownershipRegistry.end())
-        return;
-    found->files.clear();
-    found->directories.clear();
-    for (const QString& path : found->createdPaths) {
-        if (const QFileInfo info(path); info.isDir() && isUnredirected(info))
-            collectOwnedEntries(path, *found);
+    OwnershipRecord record;
+    {
+        QMutexLocker locker(&ownershipMutex);
+        const auto found = ownershipRegistry.constFind(token);
+        if (found == ownershipRegistry.constEnd()) return;
+        record = *found;
     }
+    for (const QString& path : record.createdPaths) {
+        if (const QFileInfo info(path); info.isDir() && isUnredirected(info))
+            collectOwnedEntries(path, record);
+    }
+    record.finalized = true;
+    QMutexLocker locker(&ownershipMutex);
+    ownershipRegistry.insert(token, std::move(record));
 }
 
 QJsonObject ownershipObject(const QString& token)
@@ -1737,6 +1748,8 @@ QJsonObject operationEnvironmentCreate(const QJsonObject& input, const Context& 
         return errorObject(QStringLiteral("io"),
             QStringLiteral("failed to write the ownership marker"));
     const auto withOwnership = [&](QJsonObject result) {
+        reportProgress(context, QStringLiteral("ownership"),
+            QStringLiteral("Recording files eligible for rollback"));
         finalizeOwnership(ownershipToken);
         const QJsonObject ownership = ownershipObject(ownershipToken);
         result.insert(QStringLiteral("ownership"), ownership);
@@ -1871,6 +1884,9 @@ QJsonObject operationEnvironmentRollback(const QJsonObject& request, const Conte
         if (found == ownershipRegistry.constEnd())
             return errorObject(QStringLiteral("invalid_ownership"),
                 QStringLiteral("ownership token was not issued by a create operation"));
+        if (!found->finalized)
+            return errorObject(QStringLiteral("ownership_pending"),
+                QStringLiteral("Environment creation is still recording owned files"), true);
         record = *found;
     }
     const QString requestedTarget = ownership.value(QStringLiteral("target")).toString().trimmed();
