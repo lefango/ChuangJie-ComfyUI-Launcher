@@ -3,28 +3,63 @@
 QtObject {
     id: theme
 
-    required property bool dark
+    property string themeName: "gold"
 
-    readonly property color window: dark ? "#172431" : "#F2F5F3"
-    readonly property color sidebar: dark ? "#203743" : "#FFFFFF"
-    readonly property color panel: dark ? "#203743" : "#FFFFFF"
-    readonly property color panelRaised: dark ? "#1A3039" : "#E8EFEC"
-    readonly property color border: dark ? "#2D4A53" : "#D5E2DD"
-    readonly property color borderStrong: dark ? "#3F7377" : "#A7C9BE"
-    readonly property color text: dark ? "#D9E7E5" : "#172431"
-    readonly property color textMuted: dark ? "#93B1B3" : "#536C6B"
-    readonly property color textFaint: dark ? "#6F969B" : "#5A716E"
-    readonly property color accent: dark ? "#64C8B1" : "#147A67"
-    readonly property color accentSoft: dark ? "#2B4C54" : "#D9F0E9"
-    readonly property color gold: dark ? "#C9A86A" : "#8B6727"
-    readonly property color danger: dark ? "#E77D6E" : "#B13E35"
-    readonly property color dangerSoft: dark ? "#4A2E36" : "#FCE9E6"
-    readonly property color focusRing: dark ? "#B6F4E3" : "#237A69"
+    readonly property string normalizedName: normalized(themeName)
+    readonly property bool isGold: normalizedName === "gold"
+    readonly property bool isAurora: normalizedName === "aurora"
+    readonly property bool isNebula: normalizedName === "nebula"
+
+    readonly property color window: isAurora ? "#091522" : isNebula ? "#140f20" : "#080808"
+    readonly property color background: isAurora ? "#060e19" : isNebula ? "#0f0a19" : "#000000"
+    readonly property color panel: background
+    readonly property color sidebar: window
+    readonly property color surface: isAurora ? "#0d1e2d" : isNebula ? "#1c152c" : "#101010"
+    readonly property color panelRaised: isAurora ? "#122738" : isNebula ? "#241c34" : "#191919"
+    readonly property color field: panelRaised
+    readonly property color hover: isAurora ? "#173342" : isNebula ? "#302444" : "#22211f"
+    readonly property color border: isAurora ? "#203949" : isNebula ? "#382a50" : "#292929"
+    readonly property color line: border
+    readonly property color borderStrong: isAurora ? "#2d6074" : isNebula ? "#5b417d" : "#504630"
+    readonly property color text: isAurora ? "#ecfbff" : isNebula ? "#faf3ff" : "#f7f5f1"
+    readonly property color ink: text
+    readonly property color textMuted: isAurora ? "#9cb5c8" : isNebula ? "#c1b0d0" : "#aaa9a6"
+    readonly property color muted: textMuted
+    readonly property color textFaint: isAurora ? "#7898af" : isNebula ? "#9d89b3" : "#7f7e7b"
+    readonly property color accent: isAurora ? "#61e5dc" : isNebula ? "#d1afff" : "#ebc781"
+    readonly property color highlight: isAurora ? "#a9f8d3" : isNebula ? "#fbc9ed" : "#ffe6ad"
+    readonly property color shade: isAurora ? "#3a9ed7" : isNebula ? "#9a6bfa" : "#c88b42"
+    readonly property color accentText: isAurora ? "#05282d" : isNebula ? "#250e40" : "#211704"
+    readonly property color accentSoft: isAurora ? "#10343f" : isNebula ? "#35254e" : "#2a2216"
+    readonly property color gold: accent
+    readonly property color success: "#69d6a4"
+    readonly property color danger: "#ff9188"
+    readonly property color dangerSoft: isAurora ? "#16303d" : isNebula ? "#3a2446" : "#3a2222"
+    readonly property color focusRing: accent
+    readonly property color overlay: Qt.rgba(0, 0, 0, 0.67)
+    readonly property color shadow: Qt.rgba(0, 0, 0, 0.27)
+
+    readonly property string scenerySource: {
+        if (isAurora) return "qrc:/qt/qml/ChuangJie/Launcher/scenery/aurora.webp"
+        if (isNebula) return "qrc:/qt/qml/ChuangJie/Launcher/scenery/nebula.webp"
+        return "qrc:/qt/qml/ChuangJie/Launcher/scenery/gold.webp"
+    }
+
+    readonly property string displayName: {
+        if (isAurora) return "极光冰境"
+        if (isNebula) return "绮紫星轨"
+        return "黑曜鎏金"
+    }
+
+    function normalized(value) {
+        const candidate = String(value || "gold").toLowerCase()
+        return candidate === "aurora" || candidate === "nebula" ? candidate : "gold"
+    }
 
     function stateColor(state) {
         if (state === "Failed") return danger
-        if (state === "Running") return accent
-        if (state === "Starting" || state === "Stopping") return gold
+        if (state === "Running") return success
+        if (state === "Starting" || state === "Stopping") return accent
         return textMuted
     }
 

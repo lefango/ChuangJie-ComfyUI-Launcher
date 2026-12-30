@@ -1,4 +1,4 @@
-﻿#include "LauncherProtocol.hpp"
+#include "LauncherProtocol.hpp"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -8,9 +8,9 @@
 
 namespace LauncherProtocol {
 namespace {
-const QSet<QString>& allowedCommands()
+const QStringList& allowedCommands()
 {
-    static const QSet<QString> commands = {
+    static const QStringList commands = {
         QStringLiteral("window.minimize"), QStringLiteral("window.maximize"), QStringLiteral("window.close"), QStringLiteral("window.drag"),
         QStringLiteral("progress.cancel"), QStringLiteral("components.refresh"), QStringLiteral("components.install"), QStringLiteral("components.package"), QStringLiteral("components.rollback"),
         QStringLiteral("attention.check"), QStringLiteral("attention.install"), QStringLiteral("launcher.start"), QStringLiteral("launcher.stop"), QStringLiteral("launcher.checkUpdate"), QStringLiteral("launcher.openComfy"), QStringLiteral("device.status"),
@@ -26,6 +26,11 @@ const QSet<QString>& allowedCommands()
     };
     return commands;
 }
+const QSet<QString>& allowedCommandSet()
+{
+    static const QSet<QString> commands(allowedCommands().cbegin(), allowedCommands().cend());
+    return commands;
+}
 bool validDepth(const QJsonValue& value, int depth)
 {
     if (!value.isArray() && !value.isObject()) return true;
@@ -39,7 +44,8 @@ bool validDepth(const QJsonValue& value, int depth)
     return true;
 }
 }
-bool isAllowedCommand(const QString& command) noexcept { return allowedCommands().contains(command); }
+const QStringList& allCommands() { return allowedCommands(); }
+bool isAllowedCommand(const QString& command) noexcept { return allowedCommandSet().contains(command); }
 qsizetype maximumMessageBytes(const QString& command) noexcept
 {
     if (command == QStringLiteral("materials.request") || command == QStringLiteral("shares.request")) return 96 * 1024 * 1024;

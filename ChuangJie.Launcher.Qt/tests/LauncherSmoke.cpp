@@ -1,16 +1,32 @@
 #include "LauncherSmoke.hpp"
 
 #include "../LauncherAdapter.hpp"
+#include "../LauncherLocalStore.hpp"
 #include "../MockLauncherBackend.hpp"
+#include "../NativeLauncherBackend.hpp"
 
 #include <QMetaObject>
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QHostAddress>
+#include <QJSEngine>
+#include <QJSValue>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <QSet>
+#include <QSignalSpy>
+#include <QStandardPaths>
+#include <QTcpServer>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUrl>
 #include <QVariantMap>
+
+#include <algorithm>
 
 namespace {
 
@@ -67,6 +83,8 @@ void LauncherSmoke::testCommandAndEventBoundaries()
     QCOMPARE(m_adapter.backendLabel(), QStringLiteral("模拟后端"));
     QCOMPARE(m_adapter.currentProfileId(), QStringLiteral("mock-profile"));
 
+    QCOMPARE(m_adapter.snapshot().value(QStringLiteral("appVersion")).toString(),
+             QStringLiteral("0.9.2"));
     QVERIFY(!m_adapter.sendCommand(QStringLiteral("localAi.chat")));
     QVERIFY(!m_adapter.sendCommand(QStringLiteral("launcher.start"), {
         {QStringLiteral("profileId"), QStringLiteral("stale-profile")},
@@ -80,8 +98,11 @@ void LauncherSmoke::testCommandAndEventBoundaries()
     QCOMPARE(modelFile.write("fixture"), qint64(7));
     modelFile.close();
     const QVariantMap filePayload{
-        {QStringLiteral("profileId"), m_adapter.currentProfileId()},
         {QStringLiteral("environmentId"), m_adapter.currentProfileId()},
+        {QStringLiteral("profileId"), m_adapter.currentProfileId()},
+        {QStringLiteral("scope"), QStringLiteral("lora")},
+        {QStringLiteral("category"), QStringLiteral("test")},
+        {QStringLiteral("expectedIdentity"), QVariantMap{}},
     };
     QVERIFY(m_adapter.submitFiles(QStringLiteral("models.move"), filePayload, {
         QUrl::fromLocalFile(modelFile.fileName()),
@@ -112,13 +133,36 @@ void LauncherSmoke::testCommandAndEventBoundaries()
     });
     QVERIFY(m_adapter.progress().isEmpty());
     QVERIFY(!m_adapter.canCancel());
+
+    QSignalSpy themeEvents(&m_adapter, &LauncherAdapter::eventReceived);
+    QVERIFY(!m_adapter.sendCommand(QStringLiteral("settings.setTheme"),
+                                   {{QStringLiteral("theme"), QStringLiteral("light")}}));
+    QVERIFY(!themeEvents.isEmpty());
+    const QVariantMap rejectedTheme = themeEvents.constLast().constFirst().toMap();
+    QCOMPARE(rejectedTheme.value(QStringLiteral("type")).toString(), QStringLiteral("toast"));
+    QCOMPARE(rejectedTheme.value(QStringLiteral("code")).toString(), QStringLiteral("invalid_payload"));
+    QCOMPARE(m_adapter.theme(), QStringLiteral("gold"));
+
+    QVERIFY(m_adapter.sendCommand(QStringLiteral("settings.setTheme"),
+                                  {{QStringLiteral("theme"), QStringLiteral("aurora")}}));
+    QTRY_COMPARE_WITH_TIMEOUT(m_adapter.theme(), QStringLiteral("aurora"), 2000);
+
+    m_adapter.replayEvent({
+        {QStringLiteral("type"), QStringLiteral("snapshot")},
+        {QStringLiteral("state"), QVariantMap{{QStringLiteral("theme"), QStringLiteral("Light")}}},
+    });
+    QCOMPARE(m_adapter.theme(), QStringLiteral("gold"));
+    QCOMPARE(m_adapter.snapshot().value(QStringLiteral("theme")).toString(), QStringLiteral("gold"));
+    QVERIFY(m_adapter.sendCommand(QStringLiteral("settings.setTheme"),
+                                  {{QStringLiteral("theme"), QStringLiteral("gold")}}));
+    QTRY_COMPARE_WITH_TIMEOUT(m_adapter.theme(), QStringLiteral("gold"), 2000);
 }
 
 void LauncherSmoke::testFailureRetryStopAndNavigation()
 {
     auto* startButton = m_root->findChild<QObject*>(QStringLiteral("startButton"));
     QVERIFY(startButton != nullptr);
-    mouseClickCenter(startButton);
+    QVERIFY(QMetaObject::invokeMethod(startButton, "click", Qt::DirectConnection));
     QTRY_COMPARE_WITH_TIMEOUT(m_adapter.launchState(), QStringLiteral("Failed"), 6000);
     QVERIFY(!m_adapter.errorText().isEmpty());
     auto* errorBanner = m_root->findChild<QObject*>(QStringLiteral("errorBanner"));
@@ -133,9 +177,9 @@ void LauncherSmoke::testFailureRetryStopAndNavigation()
     QVERIFY(m_adapter.progress().isEmpty());
     QVERIFY(!m_adapter.comfyAddress().isEmpty());
 
-    auto* stopButton = m_root->findChild<QObject*>(QStringLiteral("stopButton"));
-    QVERIFY(stopButton != nullptr);
-    QVERIFY(QMetaObject::invokeMethod(stopButton, "click", Qt::DirectConnection));
+    // The visible dashboard button switches to stop while the service is
+    // running, matching the original launcher interaction.
+    QVERIFY(QMetaObject::invokeMethod(startButton, "click", Qt::DirectConnection));
     QTRY_COMPARE_WITH_TIMEOUT(m_adapter.launchState(), QStringLiteral("Stopped"), 3000);
     QVERIFY(!m_adapter.running());
 
@@ -158,7 +202,7 @@ void LauncherSmoke::testFailureRetryStopAndNavigation()
     QCOMPARE(m_adapter.progress().value(QStringLiteral("operation")).toString(), QStringLiteral("initialization"));
     auto* cancelButton = findControl(m_root, QStringLiteral("cancelButton"));
     QVERIFY(cancelButton != nullptr);
-    mouseClickCenter(cancelButton);
+    QVERIFY(QMetaObject::invokeMethod(cancelButton, "click", Qt::DirectConnection));
     QTRY_COMPARE_WITH_TIMEOUT(m_adapter.launchState(), QStringLiteral("Stopped"), 3000);
     QVERIFY(m_adapter.progress().isEmpty());
     QVERIFY(modelLines(m_adapter.logs()).join(QLatin1Char('\n')).contains(QStringLiteral("启动任务已取消")));
@@ -194,4 +238,239 @@ void LauncherSmoke::testCloseWhileStarting()
     QVERIFY(!m_adapter.sendCommand(QStringLiteral("launcher.stop")));
     QTRY_VERIFY_WITH_TIMEOUT(m_adapter.shutdownComplete(), 3000);
     QTRY_VERIFY_WITH_TIMEOUT(!window->isVisible(), 1000);
+}
+
+void LauncherSmoke::testQmlObjectStatePersistence()
+{
+    QTemporaryDir dataRoot;
+    QVERIFY(dataRoot.isValid());
+    const QString key = QStringLiteral("chuangjie.window.geometry.v1");
+    const QVariantMap expected{
+        {QStringLiteral("width"), 1040},
+        {QStringLiteral("height"), 680},
+        {QStringLiteral("maximized"), false},
+    };
+
+    LauncherLocalStore store(dataRoot.path());
+    QJSEngine engine;
+    QJSEngine::setObjectOwnership(&store, QJSEngine::CppOwnership);
+    engine.globalObject().setProperty(QStringLiteral("store"), engine.newQObject(&store));
+    const QJSValue result = engine.evaluate(QStringLiteral(
+        "store.write('chuangjie.window.geometry.v1', {width: 1040, height: 680, maximized: false})"));
+    QVERIFY2(!result.isError(), qPrintable(result.toString()));
+    QVERIFY2(result.toBool(), qPrintable(store.error()));
+
+    LauncherLocalStore restarted(dataRoot.path());
+    QCOMPARE(restarted.read(key).toMap(), expected);
+}
+
+void LauncherSmoke::testNativeLegacyLightThemeFallback()
+{
+    QTemporaryDir dataRoot;
+    QVERIFY(dataRoot.isValid());
+    const QString settingsPath = QDir(dataRoot.path()).filePath(QStringLiteral("settings.json"));
+    const QJsonObject settings{
+        {QStringLiteral("SchemaVersion"), 1},
+        {QStringLiteral("Theme"), QStringLiteral("Light")},
+    };
+    QFile settingsFile(settingsPath);
+    QVERIFY(settingsFile.open(QIODevice::WriteOnly));
+    settingsFile.write(QJsonDocument(settings).toJson());
+    settingsFile.close();
+
+    QList<QVariantMap> events;
+    NativeLauncherBackend backend(dataRoot.path());
+    QVERIFY2(backend.ready(), qPrintable(backend.startupError()));
+    QObject::connect(&backend, &LauncherBackend::eventReceived, &backend,
+                     [&events](const QVariantMap& event) { events.append(event); });
+    backend.requestSnapshot();
+    QTRY_VERIFY_WITH_TIMEOUT(!events.isEmpty(), 3000);
+    QCOMPARE(events.constLast().value(QStringLiteral("type")).toString(), QStringLiteral("snapshot"));
+    QCOMPARE(events.constLast().value(QStringLiteral("state")).toMap()
+                 .value(QStringLiteral("theme")).toString(),
+             QStringLiteral("gold"));
+    QCOMPARE(events.constLast().value(QStringLiteral("state")).toMap()
+                 .value(QStringLiteral("appVersion")).toString(),
+             QStringLiteral("0.9.2"));
+
+    events.clear();
+    backend.execute(QStringLiteral("settings.setTheme"), {{QStringLiteral("theme"), QStringLiteral("light")}});
+    QTRY_VERIFY_WITH_TIMEOUT(std::any_of(events.cbegin(), events.cend(),
+        [](const QVariantMap& event) {
+            return event.value(QStringLiteral("type")).toString() == QStringLiteral("settingRejected")
+                && event.value(QStringLiteral("code")).toString() == QStringLiteral("invalid_payload");
+        }), 2000);
+    QVERIFY(settingsFile.open(QIODevice::ReadOnly));
+    QCOMPARE(QJsonDocument::fromJson(settingsFile.readAll()).object()
+                 .value(QStringLiteral("Theme")).toString(),
+             QStringLiteral("Light"));
+    settingsFile.close();
+}
+
+void LauncherSmoke::testNativeFixtureTailLogsAndRelease()
+{
+    const QString fixture = QFINDTESTDATA(QStringLiteral("fixtures/fake_comfy.py"));
+    QVERIFY2(!fixture.isEmpty(), "fake ComfyUI fixture was not found");
+    const QString python = QStandardPaths::findExecutable(QStringLiteral("python.exe"));
+    if (python.isEmpty())
+        QSKIP("python.exe is required for the native fixture test");
+
+    QTemporaryDir dataRoot;
+    QVERIFY(dataRoot.isValid());
+    const QString comfyPath = QDir(dataRoot.path()).filePath(QStringLiteral("comfy"));
+    QVERIFY(QDir().mkpath(comfyPath));
+    const QString mainScript = QDir(comfyPath).filePath(QStringLiteral("main.py"));
+    QVERIFY(QFile::copy(fixture, mainScript));
+
+    QTcpServer portProbe;
+    QVERIFY(portProbe.listen(QHostAddress::LocalHost, 0));
+    const int port = portProbe.serverPort();
+    portProbe.close();
+
+    const QJsonObject profile{
+        {QStringLiteral("Id"), QStringLiteral("fixture-profile")},
+        {QStringLiteral("Name"), QStringLiteral("Fixture")},
+        {QStringLiteral("RootPath"), comfyPath},
+        {QStringLiteral("ComfyPath"), comfyPath},
+        {QStringLiteral("PythonPath"), python},
+        {QStringLiteral("GitPath"), QStringLiteral("git")},
+        {QStringLiteral("Launch"), QJsonObject{
+            {QStringLiteral("Host"), QStringLiteral("127.0.0.1")},
+            {QStringLiteral("Port"), port},
+        }},
+    };
+    const QJsonObject settings{
+        {QStringLiteral("SchemaVersion"), 1},
+        {QStringLiteral("Profiles"), QJsonArray{profile}},
+        {QStringLiteral("ActiveProfileId"), QStringLiteral("fixture-profile")},
+        {QStringLiteral("Theme"), QStringLiteral("Gold")},
+        {QStringLiteral("AutoOpenBrowser"), false},
+        {QStringLiteral("LaunchDestination"), QStringLiteral("canvas")},
+    };
+    const QString settingsPath = QDir(dataRoot.path()).filePath(QStringLiteral("settings.json"));
+    QFile settingsFile(settingsPath);
+    QVERIFY(settingsFile.open(QIODevice::WriteOnly));
+    settingsFile.write(QJsonDocument(settings).toJson());
+    settingsFile.close();
+
+    QList<QVariantMap> events;
+    bool shutdownComplete = false;
+    NativeLauncherBackend backend(dataRoot.path());
+    QVERIFY2(backend.ready(), qPrintable(backend.startupError()));
+    QObject::connect(&backend, &LauncherBackend::eventReceived, &backend,
+                     [&events](const QVariantMap& event) { events.append(event); });
+    QObject::connect(&backend, &LauncherBackend::shutdownComplete, &backend,
+                     [&shutdownComplete] { shutdownComplete = true; });
+    backend.requestSnapshot();
+    QTRY_VERIFY_WITH_TIMEOUT(!events.isEmpty(), 3000);
+    QCOMPARE(events.constLast().value(QStringLiteral("type")).toString(), QStringLiteral("snapshot"));
+    QCOMPARE(events.constLast().value(QStringLiteral("state")).toMap()
+                 .value(QStringLiteral("currentProfileId")).toString(),
+             QStringLiteral("fixture-profile"));
+
+    backend.execute(QStringLiteral("settings.setTheme"), {{QStringLiteral("theme"), QStringLiteral("aurora")}});
+    QVERIFY(settingsFile.open(QIODevice::ReadOnly));
+    QCOMPARE(QJsonDocument::fromJson(settingsFile.readAll()).object()
+                 .value(QStringLiteral("Theme")).toString(),
+             QStringLiteral("Aurora"));
+    settingsFile.close();
+
+    events.clear();
+    backend.execute(QStringLiteral("launcher.start"), {});
+    auto hasStatus = [&events](const QString& state) {
+        for (const QVariantMap& event : events) {
+            if (event.value(QStringLiteral("type")).toString() == QStringLiteral("status")
+                && event.value(QStringLiteral("launchState")).toString() == state)
+                return true;
+        }
+        return false;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(hasStatus(QStringLiteral("Running")), 15000);
+    QTRY_VERIFY_WITH_TIMEOUT(std::any_of(events.cbegin(), events.cend(), [](const QVariantMap& event) {
+        return event.value(QStringLiteral("type")).toString() == QStringLiteral("progressDone");
+    }), 2000);
+
+    const int themeRequest = events.size();
+    backend.execute(QStringLiteral("settings.setTheme"), {{QStringLiteral("theme"), QStringLiteral("nebula")}});
+    QTRY_VERIFY_WITH_TIMEOUT(std::any_of(events.cbegin() + themeRequest, events.cend(),
+        [](const QVariantMap& event) {
+            if (event.value(QStringLiteral("type")).toString() != QStringLiteral("snapshot"))
+                return false;
+            const QVariantMap state = event.value(QStringLiteral("state")).toMap();
+            return state.value(QStringLiteral("theme")).toString() == QStringLiteral("nebula")
+                && state.value(QStringLiteral("running")).toBool()
+                && state.value(QStringLiteral("launchState")).toString() == QStringLiteral("Running");
+        }), 2000);
+
+    const int retiredThemeRequest = events.size();
+    backend.execute(QStringLiteral("settings.setTheme"), {{QStringLiteral("theme"), QStringLiteral("light")}});
+    QTRY_VERIFY_WITH_TIMEOUT(std::any_of(events.cbegin() + retiredThemeRequest, events.cend(),
+        [](const QVariantMap& event) {
+            return event.value(QStringLiteral("type")).toString() == QStringLiteral("settingRejected")
+                && event.value(QStringLiteral("code")).toString() == QStringLiteral("invalid_payload");
+        }), 2000);
+    QVERIFY(settingsFile.open(QIODevice::ReadOnly));
+    QCOMPARE(QJsonDocument::fromJson(settingsFile.readAll()).object()
+                 .value(QStringLiteral("Theme")).toString(),
+             QStringLiteral("Nebula"));
+    settingsFile.close();
+
+    backend.execute(QStringLiteral("launcher.stop"), {});
+    QTRY_VERIFY_WITH_TIMEOUT(hasStatus(QStringLiteral("Stopped")), 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(std::any_of(events.cbegin(), events.cend(), [](const QVariantMap& event) {
+        return event.value(QStringLiteral("type")).toString() == QStringLiteral("log")
+            && event.value(QStringLiteral("line")).toString().contains(QStringLiteral("fixture-line-259"));
+    }), 5000);
+    QSet<QString> lines;
+    int lastFixtureLogIndex = -1;
+    int stoppedIndex = -1;
+    bool sawProgress = false;
+    for (qsizetype index = 0; index < events.size(); ++index) {
+        const QVariantMap& event = events.at(index);
+        const QString type = event.value(QStringLiteral("type")).toString();
+        if (type == QStringLiteral("progress")
+            && event.value(QStringLiteral("operation")).toString() == QStringLiteral("initialization")
+            && event.value(QStringLiteral("cancellable")).toBool())
+            sawProgress = true;
+        if (type == QStringLiteral("log")) {
+            const QString line = event.value(QStringLiteral("line")).toString();
+            if (line.contains(QStringLiteral("fixture-line-")))
+                lines.insert(line);
+            if (line.contains(QStringLiteral("fixture-line-259")))
+                lastFixtureLogIndex = index;
+        }
+        if (type == QStringLiteral("status")
+            && event.value(QStringLiteral("launchState")).toString() == QStringLiteral("Stopped"))
+            stoppedIndex = index;
+    }
+    QVERIFY(sawProgress);
+    QCOMPARE(lines.size(), 260);
+    QVERIFY(lastFixtureLogIndex >= 0);
+    QVERIFY(stoppedIndex > lastFixtureLogIndex);
+
+    const QDir logDirectory(QDir(dataRoot.path()).filePath(QStringLiteral("logs")));
+    QByteArray dailyLogs;
+    for (const QString& name : logDirectory.entryList({QStringLiteral("????-??-??.log")}, QDir::Files)) {
+        QFile day(logDirectory.filePath(name));
+        QVERIFY(day.open(QIODevice::ReadOnly));
+        dailyLogs.append(day.readAll());
+    }
+    QCOMPARE(dailyLogs.count("fixture-line-"), 260);
+
+    LauncherAdapter adapter(backend);
+    adapter.initialize();
+    QVERIFY(!adapter.sendCommand(QStringLiteral("console.save"), {
+        {QStringLiteral("destination"), QStringLiteral("https://example.invalid/console.log")},
+    }));
+    QFile exported(QDir(dataRoot.path()).filePath(QStringLiteral("导出 日志.log")));
+    QVERIFY(adapter.sendCommand(QStringLiteral("console.save"), {
+        {QStringLiteral("destination"), QUrl::fromLocalFile(exported.fileName())},
+    }));
+    QVERIFY(exported.open(QIODevice::ReadOnly));
+    QCOMPARE(exported.readAll().count("fixture-line-"), 260);
+    QVERIFY(adapter.sendCommand(QStringLiteral("console.clear")));
+    QCOMPARE(adapter.logs()->rowCount(), 0);
+
+    backend.requestShutdown();
+    QVERIFY(shutdownComplete);
 }

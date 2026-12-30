@@ -17,6 +17,9 @@ private slots:
     void testFailureRetryStopAndNavigation();
     void testShutdownFromFailedState();
     void testCloseWhileStarting();
+    void testQmlObjectStatePersistence();
+    void testNativeLegacyLightThemeFallback();
+    void testNativeFixtureTailLogsAndRelease();
 
 private:
     QObject* m_root;
