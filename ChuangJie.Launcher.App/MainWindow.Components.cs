@@ -76,7 +76,7 @@ public sealed partial class MainWindow
                     var compatible=await catalog.GetOptionsAsync(component,actual,ct);
                     option=compatible.SingleOrDefault(x=>x.Id==option!.Id)??throw new InvalidOperationException("当前 Python、平台或驱动不再支持所选 PyTorch 组合，请重新选择。");
                 }
-                var candidate=await new ComponentEnvironmentService(runner,InstallationRoot,http)
+                var candidate=await new ComponentEnvironmentService(runner,InstallationRoot,http,nativeDownloads:true)
                     .PrepareAsync(source,component,option,network,package,action,log,progress,ct);
                 log("正在检查并切换候选环境");
                 _=await catalog.DetectAsync(candidate,ct);

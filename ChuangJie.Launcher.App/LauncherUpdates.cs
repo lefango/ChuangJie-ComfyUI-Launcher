@@ -123,7 +123,7 @@ public sealed partial class MainWindow
                     SetUpdateMessage($"正在下载 {update.Version}：{p.Received / 1048576d:F1} / {update.Size / 1048576d:F1} MB");
                     PostLauncherProgress("下载启动器更新",Math.Clamp(p.Received*100d/update.Size,0,100),speed,remaining);
                 });
-                try{downloadedInstaller = await new LauncherUpdateService(http,settings.Network).DownloadAsync(update, cache, progress, updateDownload.Token);}
+                try{downloadedInstaller = await new LauncherUpdateService(http,settings.Network,nativeDownloads:true).DownloadAsync(update, cache, progress, updateDownload.Token);}
                 finally{downloading=false;}
             }
             SetUpdateMessage("下载完成，正在校验安装包…");PostLauncherProgress("正在校验安装包",100);

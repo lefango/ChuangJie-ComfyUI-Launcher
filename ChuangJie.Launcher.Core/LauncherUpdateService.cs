@@ -10,6 +10,10 @@ public sealed record LauncherUpdate(Version Version, string FileName, Uri Downlo
 
 public sealed class LauncherUpdateService(HttpClient http,NetworkSettings? network=null)
 {
+    private readonly bool nativeDownloads;
+
+    public LauncherUpdateService(HttpClient http,NetworkSettings? network,bool nativeDownloads) : this(http,network)=>this.nativeDownloads=nativeDownloads;
+
     public static bool CanApplyAutomatically(LaunchState state,bool hasActiveTask)
         =>!hasActiveTask&&state is LaunchState.Stopped or LaunchState.Failed;
     public const string LegacyRepository = "lefango/ChuangJie-ComfyUI-Launcher";
@@ -168,7 +172,7 @@ public sealed class LauncherUpdateService(HttpClient http,NetworkSettings? netwo
         // Use a unique cache directory so failed verification cannot replace a prior verified installer.
         Directory.CreateDirectory(directory);
         var destination = Path.Combine(directory, update.FileName);
-        await new DownloadService(http,network:network,channel:"launcher").DownloadAsync(update.DownloadUrl, destination, progress, update.Sha256, ct);
+        await new DownloadService(http,nativeDownloads,network:network,channel:"launcher").DownloadAsync(update.DownloadUrl, destination, progress, update.Sha256, ct);
         try
         {
             await VerifyAsync(update, destination, ct);

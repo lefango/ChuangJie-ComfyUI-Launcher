@@ -10,6 +10,10 @@ namespace ChuangJie.Launcher.Core;
 
 public sealed class EnvironmentBootstrapper(IProcessRunner runner,HttpClient http)
 {
+    private readonly bool nativeDownloads;
+
+    public EnvironmentBootstrapper(IProcessRunner runner,HttpClient http,bool nativeDownloads) : this(runner,http)=>this.nativeDownloads=nativeDownloads;
+
     private const string GitArchiveSha256="A53B90A42D9A5E3AC992F525B5805C4DBB8A013B09A32EDFDCF9A551FD8CFE2D";
     private const string PythonInstallerUrl="https://www.python.org/ftp/python/3.13.11/python-3.13.11-amd64.exe";
     private const string GitArchiveUrl="https://github.com/git-for-windows/git/releases/download/v2.39.2.windows.1/MinGit-2.39.2-64-bit.zip";
@@ -108,7 +112,7 @@ public sealed class EnvironmentBootstrapper(IProcessRunner runner,HttpClient htt
         log?.Invoke("检查新环境的 SageAttention 兼容性并准备独立依赖。");
         try
         {
-            var state=await new SageAttentionService(runner,root,http).EnsureAsync(profile,network,log,progress,ct);
+            var state=await new SageAttentionService(runner,root,http,nativeDownloads:nativeDownloads).EnsureAsync(profile,network,log,progress,ct);
             ct.ThrowIfCancellationRequested();
             if(!state.Available)
             {
@@ -135,7 +139,7 @@ public sealed class EnvironmentBootstrapper(IProcessRunner runner,HttpClient htt
         }
         log?.Invoke("下载："+Path.GetFileName(destination));
         var reporter=new DownloadObserver(item=>overall.Download(stage,item));
-        await new DownloadService(http,network:network).DownloadAsync(uri,destination,reporter,sha256,ct);
+        await new DownloadService(http,nativeDownloads,network:network).DownloadAsync(uri,destination,reporter,sha256,ct);
         if(!File.Exists(destination)||new FileInfo(destination).Length==0)throw new InvalidDataException("下载文件为空："+destination);
     }
 

@@ -74,7 +74,7 @@ public sealed partial class MainWindow
         IProgress<DownloadProgress> progress,Action<string> log)
     {
         using var http=ComponentHttp();http.Timeout=TimeSpan.FromMinutes(20);
-        var result=await new SageAttentionService(runner,InstallationRoot,http).EnsureAsync(source,settings.Network,log,progress,ct);
+        var result=await new SageAttentionService(runner,InstallationRoot,http,nativeDownloads:true).EnsureAsync(source,settings.Network,log,progress,ct);
         if(!result.Available)throw new InvalidOperationException(string.IsNullOrWhiteSpace(result.Error)?result.Message:result.Error);
         log("SageAttention 已通过 GPU 运算检查；PyTorch 配套包和原环境配置保持原样。");
         return result;

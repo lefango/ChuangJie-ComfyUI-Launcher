@@ -17,6 +17,11 @@ public sealed record DownloadPolicy
 
 public sealed class DownloadService(HttpClient? client=null,DownloadPolicy? policy=null,NetworkSettings? network=null,string? channel=null)
 {
+    private readonly bool useNative;
+
+    internal DownloadService(HttpClient? client,bool useNative,DownloadPolicy? policy=null,NetworkSettings? network=null,string? channel=null)
+        : this(client,policy,network,channel)=>this.useNative=useNative;
+
     public async Task DownloadAsync(Uri source,string destination,IProgress<DownloadProgress>? progress=null,string? expectedSha256=null,CancellationToken ct=default)
     {
         IReadOnlyList<Uri> sources=network?.Mirrors==null ? DownloadMirrors.Candidates(source)
@@ -34,7 +39,7 @@ public sealed class DownloadService(HttpClient? client=null,DownloadPolicy? poli
             throw new ArgumentOutOfRangeException(nameof(policy));
         var candidates=sources.Distinct().ToArray();
         ct.ThrowIfCancellationRequested();destination=Path.GetFullPath(destination);Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-        if(client is null && NativeLauncherBackend.SupportsOperation("network.download"))
+        if((client is null||useNative) && NativeLauncherBackend.SupportsOperation("network.download"))
         {
             await NativeLauncherBackend.DownloadAsync(
                 candidates,
