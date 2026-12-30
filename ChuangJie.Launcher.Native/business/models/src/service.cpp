@@ -1,6 +1,9 @@
 #include "cj/business/models/service.hpp"
 
 #include <QDir>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QSet>
 
 #include <condition_variable>
 #include <mutex>
@@ -52,8 +55,7 @@ bool validScopeForOperation(const QString& operation, LibraryScope scope)
 struct GateState {
     std::mutex mutex;
     std::condition_variable condition;
-    QString owner;
-    int depth = 0;
+    QSet<QString> activeEnvironments;
 };
 
 QString serviceModeName(ServiceMode mode)
@@ -88,13 +90,8 @@ EnvironmentOperationGate::Lease& EnvironmentOperationGate::Lease::operator=(Leas
         return *this;
     if (state_ != nullptr) {
         std::lock_guard lock(state_->mutex);
-        if (!key_.isEmpty()) {
-            --state_->depth;
-            if (state_->depth == 0) {
-                state_->owner.clear();
-                state_->condition.notify_all();
-            }
-        }
+        state_->activeEnvironments.remove(key_);
+        state_->condition.notify_all();
     }
     state_ = std::move(other.state_);
     key_ = std::move(other.key_);
@@ -106,13 +103,8 @@ EnvironmentOperationGate::Lease::~Lease()
     if (state_ == nullptr)
         return;
     std::lock_guard lock(state_->mutex);
-    if (!key_.isEmpty()) {
-        --state_->depth;
-        if (state_->depth == 0) {
-            state_->owner.clear();
-            state_->condition.notify_all();
-        }
-    }
+    state_->activeEnvironments.remove(key_);
+    state_->condition.notify_all();
 }
 
 EnvironmentOperationGate::Lease::operator bool() const
@@ -126,7 +118,13 @@ std::optional<EnvironmentOperationGate::Lease> EnvironmentOperationGate::acquire
     std::atomic_bool* cancel,
     QString* error)
 {
-    const QString normalizedKey = QDir::cleanPath(QDir::fromNativeSeparators(key)).toCaseFolded();
+    const QFileInfo directory(key);
+    QString normalizedKey = directory.canonicalFilePath();
+    if (normalizedKey.isEmpty())
+        normalizedKey = QDir::cleanPath(directory.absoluteFilePath());
+#ifdef Q_OS_WIN
+    normalizedKey = normalizedKey.toCaseFolded();
+#endif
     std::unique_lock lock(state_->mutex);
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (true) {
@@ -135,9 +133,8 @@ std::optional<EnvironmentOperationGate::Lease> EnvironmentOperationGate::acquire
                 *error = QStringLiteral("操作已取消。");
             return std::nullopt;
         }
-        if (state_->owner.isEmpty() || state_->owner == normalizedKey) {
-            state_->owner = normalizedKey;
-            ++state_->depth;
+        if (!state_->activeEnvironments.contains(normalizedKey)) {
+            state_->activeEnvironments.insert(normalizedKey);
             return Lease(state_, normalizedKey);
         }
         if (timeout.count() > 0 && std::chrono::steady_clock::now() >= deadline) {
@@ -356,9 +353,88 @@ ServiceResult ModelsService::prepareFolder(const BridgeEnvironment& environment,
         : executeModel(environment, scope, request, cancel);
 }
 
+ServiceResult ModelsService::moveDroppedFiles(const BridgeEnvironment& environment,
+    LibraryScope scope, const QString& installationRoot, const QString& category,
+    const QJsonValue& expectedIdentity, const QStringList& files, FileMoveBatch& batch,
+    std::atomic_bool* cancel)
+{
+    batch = {};
+    const QString operation = QStringLiteral("prepare-folder");
+    auto reject = [&](const QString& code, const QString& message) {
+        return fail(environment, scope, operation, code, message, expectedIdentity);
+    };
+    auto cancelled = [&] { return cancel != nullptr && cancel->load(std::memory_order_relaxed); };
+    if (files.isEmpty() || files.size() > 100)
+        return reject(QStringLiteral("invalid"), QStringLiteral("每次请拖入 1 到 100 个模型文件。"));
+    if (!expectedIdentity.isObject())
+        return reject(QStringLiteral("identity_mismatch"), QStringLiteral("请先读取当前模型资料库。"));
+
+    QString gateError;
+    auto operationLease = gate_->acquire(environment.comfyPath, options_.serializationTimeout, cancel, &gateError);
+    if (!operationLease)
+        return reject(cancelled() ? QStringLiteral("cancelled") : QStringLiteral("busy"), gateError);
+
+    PreparedCall call;
+    call.scope = scope;
+    call.model = scope != LibraryScope::Lora;
+    call.request.environmentId = environment.id;
+    call.request.operation = operation;
+    call.request.body.insert(QStringLiteral("category"), category);
+    call.request.expectedIdentity = expectedIdentity;
+    const auto prepared = executePrepared(environment, call, cancel, true);
+    if (!prepared.ok)
+        return prepared;
+    const auto parts = prepared.result.toObject().value(QStringLiteral("parts"));
+    if (!parts.isArray())
+        return reject(QStringLiteral("invalid_response"), QStringLiteral("资料库未返回分类路径。"));
+    QStringList categoryParts;
+    for (const auto part : parts.toArray()) {
+        if (!part.isString())
+            return reject(QStringLiteral("invalid_response"), QStringLiteral("资料库返回的分类路径无效。"));
+        categoryParts.append(part.toString());
+    }
+
+    QString leaseError;
+    auto fileLease = environment_.acquireEnvironmentLease(environment.comfyPath,
+        options_.serializationTimeout, cancel, &leaseError);
+    if (!fileLease)
+        return reject(cancelled() ? QStringLiteral("cancelled") : QStringLiteral("busy"), leaseError);
+
+    QString listenError;
+    const bool listening = environment_.isListening(environment.host, environment.port, &listenError);
+    if (!listenError.isEmpty())
+        return reject(QStringLiteral("connection_error"), listenError);
+    if (listening)
+        return reject(QStringLiteral("server_running"), QStringLiteral("请停止 ComfyUI 后再移动模型。"));
+
+    BridgeRequest verify;
+    verify.environmentId = environment.id;
+    verify.operation = QStringLiteral("describe");
+    verify.expectedIdentity = expectedIdentity;
+    const auto verified = scope == LibraryScope::Lora
+        ? executeLora(environment, verify, cancel) : executeModel(environment, scope, verify, cancel);
+    if (!verified.ok)
+        return verified;
+    if (verified.mode == ServiceMode::Online)
+        return reject(QStringLiteral("server_running"), QStringLiteral("请停止 ComfyUI 后再移动模型。"));
+
+    const ModelFileMover mover;
+    for (const QString& file : files) {
+        if (cancelled())
+            return reject(QStringLiteral("cancelled"), QStringLiteral("操作已取消。"));
+        if (!environment_.canProvideOfflineProof(environment.comfyPath))
+            return reject(QStringLiteral("server_running"), QStringLiteral("无法确认所选 ComfyUI 已停止。"));
+        auto moved = mover.moveFiles(installationRoot, scope, categoryParts, {file});
+        batch.moved += moved.moved;
+        batch.outcomes.append(moved.outcomes);
+    }
+    return {true, ServiceMode::Offline, prepared.result, verified.identity, {}, {}, false};
+}
+
 ServiceResult ModelsService::executePrepared(const BridgeEnvironment& environment,
     const PreparedCall& call,
-    std::atomic_bool* cancel)
+    std::atomic_bool* cancel,
+    bool gateHeld)
 {
     const BridgeRequest& request = call.request;
     const bool model = call.model;
@@ -405,6 +481,12 @@ ServiceResult ModelsService::executePrepared(const BridgeEnvironment& environmen
             fromBridge(described, QJsonValue(QJsonValue::Null), false));
     }
     const QJsonValue identity = described.result;
+    const double protocol = identity.toObject().value(QStringLiteral("protocol")).toDouble();
+    if (protocol != 2 && (model || protocol != 1)) {
+        return finish(environment, call.scope, request.operation,
+            fail(environment, call.scope, request.operation,
+                QStringLiteral("service_upgrade_required"), QStringLiteral("资料库协议版本不受支持。"), identity));
+    }
     if (model) {
         if (!identity.isObject()
             || identity.toObject().value(QStringLiteral("scope")).toString() != scopeName(call.scope)) {
@@ -423,7 +505,7 @@ ServiceResult ModelsService::executePrepared(const BridgeEnvironment& environmen
                 QStringLiteral("资料库位置已变化；本次未写入，原环境草稿已保留。"),
                 identity));
     }
-    if (request.operation == QStringLiteral("describe"))
+    if (model && request.operation == QStringLiteral("describe"))
         return finish(environment, call.scope, request.operation,
             ServiceResult{true, ServiceMode::Offline, identity, identity, {}, {}, false});
 
@@ -436,7 +518,7 @@ ServiceResult ModelsService::executePrepared(const BridgeEnvironment& environmen
                 QStringLiteral("无法确认所选环境端口状态：") + listenError,
                 identity));
     }
-    if (model && write && listening) {
+    if (listening && ((model && write) || request.operation == QStringLiteral("prepare-folder"))) {
         return finish(environment, call.scope, request.operation,
             fail(environment, call.scope, request.operation,
                 QStringLiteral("server_running"),
@@ -444,32 +526,10 @@ ServiceResult ModelsService::executePrepared(const BridgeEnvironment& environmen
                 identity));
     }
 
+    // The Python process owns the cross-process byte lock while it writes or
+    // recovers a transaction. Keep a separate in-process gate around the call.
     std::optional<EnvironmentOperationGate::Lease> serializationLease;
-    std::unique_ptr<EnvironmentLease> environmentLease;
-    auto acquireEnvironmentLease = [&]() -> std::optional<ServiceResult> {
-        if (environmentLease)
-            return std::nullopt;
-        QString leaseError;
-        environmentLease = environment_.acquireEnvironmentLease(environment.comfyPath,
-            options_.serializationTimeout, cancel, &leaseError);
-        if (environmentLease)
-            return std::nullopt;
-        const bool cancelled = cancel != nullptr && cancel->load(std::memory_order_relaxed);
-        const bool busy = leaseError.contains(QStringLiteral("尚未结束"))
-            || leaseError.contains(QStringLiteral("正在启动"))
-            || leaseError.contains(QStringLiteral("正在运行"));
-        return finish(environment, call.scope, request.operation,
-            fail(environment, call.scope, request.operation,
-                cancelled ? QStringLiteral("cancelled")
-                          : (busy ? QStringLiteral("busy")
-                                  : QStringLiteral("connection_error")),
-                cancelled ? QStringLiteral("操作已取消。")
-                          : (leaseError.isEmpty()
-                                  ? QStringLiteral("无法取得资料库环境锁。")
-                                  : leaseError),
-                identity));
-    };
-    if (write) {
+    if (!gateHeld && (write || request.operation == QStringLiteral("library"))) {
         QString gateError;
         serializationLease = gate_->acquire(environment.comfyPath,
             options_.serializationTimeout, cancel, &gateError);
@@ -484,16 +544,16 @@ ServiceResult ModelsService::executePrepared(const BridgeEnvironment& environmen
                                       : gateError),
                     identity));
         }
-        if (model || !listening) {
-            if (const auto failure = acquireEnvironmentLease())
-                return *failure;
-        }
     }
 
     if (!model && listening) {
         return finish(environment, call.scope, request.operation,
             executeLoraPrepared(environment, request, identity, cancel));
     }
+
+    if (request.operation == QStringLiteral("describe"))
+        return finish(environment, call.scope, request.operation,
+            ServiceResult{true, ServiceMode::Offline, identity, identity, {}, {}, false});
 
     BridgeRequest operationRequest = request;
     if (model)
@@ -529,7 +589,9 @@ ServiceResult ModelsService::executeLoraPrepared(const BridgeEnvironment& enviro
             QStringLiteral("当前端口服务与所选环境的 LoRA 资料库不匹配，或共享服务需要升级。未写入；草稿已保留。"),
             localIdentity);
     }
-    if (!sameIdentity(localIdentity, remoteIdentity.result, false)) {
+    const double remoteProtocol = remoteIdentity.result.toObject().value(QStringLiteral("protocol")).toDouble();
+    if ((remoteProtocol != 1 && remoteProtocol != 2)
+        || !sameIdentity(localIdentity, remoteIdentity.result, false)) {
         return fail(environment, LibraryScope::Lora, request.operation,
             QStringLiteral("identity_mismatch"),
             QStringLiteral("当前端口服务与所选环境的 LoRA 资料库不匹配，或共享服务需要升级。未写入；草稿已保留。"),
@@ -568,6 +630,7 @@ ServiceResult ModelsService::fail(const BridgeEnvironment& environment,
     bool uncertainWrite) const
 {
     Q_UNUSED(environment);
+    Q_UNUSED(scope);
     Q_UNUSED(operation);
     ServiceResult result;
     result.ok = false;

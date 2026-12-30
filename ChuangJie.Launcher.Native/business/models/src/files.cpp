@@ -261,7 +261,7 @@ FileMoveBatch ModelFileMover::moveFiles(const QString& installationRoot,
         const QFileInfo info(source);
         const QString extension = info.suffix().toLower();
         bool sourceQueryFailed = false;
-        if (sourceValue.trimmed().isEmpty() || !info.isAbsolute() || !info.isFile()
+        if (!QFileInfo(sourceValue).isAbsolute() || !info.isFile()
             || !modelExtensions().contains(extension)
             || isReparsePoint(source, &sourceQueryFailed) || sourceQueryFailed) {
             outcome.error = QStringLiteral("只支持直接拖入本地模型文件。");

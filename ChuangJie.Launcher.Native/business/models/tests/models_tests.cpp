@@ -352,7 +352,7 @@ void testModelDescribeAndWriteIdentity()
         QJsonObject{{QStringLiteral("id"), QStringLiteral("cat")}, {QStringLiteral("revision"), 0}},
         described.identity);
     require(saved.ok && saved.mode == ServiceMode::Offline, QStringLiteral("model write failed"));
-    require(fixture.state.leases == 1, QStringLiteral("model write did not serialize"));
+    require(fixture.state.leases == 0, QStringLiteral("native code acquired the Python writer's lock"));
     require(fixture.state.lastProcessPayload.value(QStringLiteral("expectedIdentity")).toObject()
         .value(QStringLiteral("scope")).toString() == QStringLiteral("clip"),
         QStringLiteral("model write did not bind expected identity"));
@@ -369,6 +369,12 @@ void testLoraOnlineAndNoFallback()
     fixture.state.remoteIdentity = remote;
     fixture.state.localOperationResult = QJsonObject{{QStringLiteral("items"), QJsonArray{}}};
     fixture.state.listening = true;
+
+    const auto described = fixture.service.describe(fixture.environmentProfile, LibraryScope::Lora);
+    require(described.ok && described.mode == ServiceMode::Online && fixture.state.httpCalls == 1,
+        QStringLiteral("LoRA describe must verify the running service identity"));
+    fixture.state.httpCalls = 0;
+    fixture.state.processCalls = 0;
 
     const ServiceResult result = fixture.service.listLibrary(fixture.environmentProfile,
         LibraryScope::Lora,
@@ -435,7 +441,7 @@ void testLoraOfflineSerializationAndTimeout()
             {QStringLiteral("revision"), 0}},
         identity);
     require(saved.ok && saved.mode == ServiceMode::Offline, QStringLiteral("offline LoRA write failed"));
-    require(fixture.state.leases == 1, QStringLiteral("offline write did not acquire serialization"));
+    require(fixture.state.leases == 0, QStringLiteral("native code acquired the Python writer's lock"));
     require(fixture.state.lastProcessPayload.value(QStringLiteral("body")).toObject()
         .value(QStringLiteral("name")).toString() == QStringLiteral("中文"),
         QStringLiteral("UTF-8 body did not reach bridge"));
@@ -452,6 +458,7 @@ void testLoraOfflineSerializationAndTimeout()
     fixture.state.localTimedOut = false;
     fixture.state.localDescribe = QJsonValue(QJsonValue::Object);
     fixture.state.localDescribe = QJsonObject{
+        {QStringLiteral("protocol"), 2},
         {QStringLiteral("comfyPath"), QStringLiteral("C:/fixture/ComfyUI")},
         {QStringLiteral("userDirectory"), QStringLiteral("C:/fixture/用户")},
         {QStringLiteral("userId"), QStringLiteral("default")},
@@ -467,6 +474,26 @@ void testLoraOfflineSerializationAndTimeout()
         QStringLiteral("stale identity was not rejected"));
     require(fixture.state.processCalls == processesBefore + 1,
         QStringLiteral("stale identity should stop after describe"));
+}
+
+void testEnvironmentOperationGate()
+{
+    QTemporaryDir temporary;
+    require(temporary.isValid(), QStringLiteral("operation gate fixture failed"));
+    const QString path = temporary.path();
+    EnvironmentOperationGate gate;
+    auto first = gate.acquire(path, std::chrono::milliseconds(100), nullptr, nullptr);
+    require(first.has_value(), QStringLiteral("first operation was not admitted"));
+    std::atomic_bool admitted = true;
+    std::jthread concurrent([&] {
+        admitted = gate.acquire(QDir(path).filePath(QStringLiteral(".")),
+            std::chrono::milliseconds(100), nullptr, nullptr).has_value();
+    });
+    concurrent.join();
+    require(!admitted, QStringLiteral("concurrent operation entered the same environment"));
+    first.reset();
+    require(gate.acquire(path, std::chrono::milliseconds(100), nullptr, nullptr).has_value(),
+        QStringLiteral("operation gate remained locked"));
 }
 
 void testValidationAndEvents()
@@ -528,8 +555,14 @@ public:
             "with (root/'requests.jsonl').open('a', encoding='utf-8') as stream:\n"
             "    stream.write(json.dumps(request, ensure_ascii=False)+'\\n')\n"
             "operation = request['operation']\n"
-            "identity = {'comfyPath': str(root/'ComfyUI'), 'userDirectory': str(root/'用户'),\n"
+            "identity = {'protocol': 2, 'comfyPath': str(root/'ComfyUI'), 'userDirectory': str(root/'用户'),\n"
             "    'userId': 'default', 'libraryPath': str(root/'库'), 'roots': [str(root/'模型')]}\n"
+            "if mode == 'lock-write' and operation == 'category' and sys.platform == 'win32':\n"
+            "    import msvcrt\n"
+            "    with (root/'ComfyUI'/'.chuangjie-lora-environment.lock').open('a+b') as lock:\n"
+            "        lock.seek(0)\n"
+            "        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)\n"
+            "        msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)\n"
             "if mode == 'hang-read' and operation == 'describe':\n"
             "    time.sleep(8)\n"
             "if mode == 'hang-write' and operation in ('lora', 'category', 'covers', 'delete-lora-file'):\n"
@@ -589,6 +622,17 @@ void testRealProcessStdinAndTimeouts()
     DefaultProcessPort process;
     DefaultHttpPort http;
     {
+        IsolatedBridgeFixture fixture(QStringLiteral("lock-write"));
+        LocalEnvironment environment([] { return true; });
+        ModelsService service(process, http, environment);
+        const ServiceResult described = service.describe(fixture.environment(), LibraryScope::Lora);
+        require(described.ok, QStringLiteral("lock fixture describe failed: ") + described.error);
+        const ServiceResult saved = service.saveCategory(fixture.environment(), LibraryScope::Lora,
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("fixture")}, {QStringLiteral("revision"), 0}},
+            described.identity);
+        require(saved.ok, QStringLiteral("Python child could not take the write lock: ") + saved.error);
+    }
+    {
         IsolatedBridgeFixture fixture(QStringLiteral("normal"));
         LocalEnvironment environment([] { return true; });
         BridgeTimeouts timeouts;
@@ -645,7 +689,7 @@ void testRealProcessStdinAndTimeouts()
         IsolatedBridgeFixture fixture(QStringLiteral("hang-write"));
         LocalEnvironment environment([] { return true; });
         BridgeTimeouts timeouts;
-        timeouts.write = std::chrono::milliseconds(2'000);
+        timeouts.write = std::chrono::seconds(8);
         BridgeClient client(process, http, environment, timeouts);
         BridgeRequest request;
         request.operation = QStringLiteral("lora");
@@ -824,21 +868,83 @@ void testFileImportAndSharedFolders()
         QStringLiteral("category traversal accepted"));
 }
 
+void testDroppedModelLease()
+{
+    QTemporaryDir root;
+    require(root.isValid() && shared::ensure(root.path()), QStringLiteral("shared model fixture failed"));
+    ServiceFixture fixture;
+    fixture.state.localDescribe = identityFor(QStringLiteral("C:/fixture"), QStringLiteral("clip"));
+    fixture.state.localOperationResult = QJsonObject{{QStringLiteral("parts"), QJsonArray{}}};
+    const QString source = QDir(root.path()).filePath(QStringLiteral("incoming.gguf"));
+    QFile file(source);
+    require(file.open(QIODevice::WriteOnly) && file.write("fixture") == 7, QStringLiteral("source fixture failed"));
+    file.close();
+    FileMoveBatch batch;
+    fixture.state.leaseFails = true;
+    const auto busy = fixture.service.moveDroppedFiles(fixture.environmentProfile, LibraryScope::Clip,
+        root.path(), QString(), fixture.state.localDescribe, {source}, batch);
+    require(!busy.ok && busy.code == QStringLiteral("busy") && QFile::exists(source) && batch.moved == 0,
+        QStringLiteral("model moved without acquiring the environment lease"));
+    fixture.state.leaseFails = false;
+    const auto moved = fixture.service.moveDroppedFiles(fixture.environmentProfile, LibraryScope::Clip,
+        root.path(), QString(), fixture.state.localDescribe, {source}, batch);
+    require(moved.ok && !QFile::exists(source) && batch.moved == 1 && fixture.state.leases == 2,
+        QStringLiteral("confirmed model drop failed: ") + moved.error);
+}
+
+void testProductionBridge(const QStringList& arguments)
+{
+    require(arguments.size() == 7, QStringLiteral("expected scope, ComfyUI path, port, Python and bridge"));
+    BridgeEnvironment profile;
+    profile.id = QStringLiteral("isolated-production-bridge");
+    profile.comfyPath = arguments.at(3);
+    profile.port = arguments.at(4).toUShort();
+    profile.pythonPath = arguments.at(5);
+    profile.bridgePath = arguments.at(6);
+    const auto scope = arguments.at(2) == QStringLiteral("lora") ? LibraryScope::Lora : LibraryScope::Model;
+    DefaultProcessPort process;
+    DefaultHttpPort http;
+    LocalEnvironment stopped([] { return true; });
+    ModelsService service(process, http, stopped);
+    const auto description = service.describe(profile, scope);
+    require(description.ok, QStringLiteral("production describe failed: ") + description.code + u' ' + description.error);
+    const QJsonObject category{{QStringLiteral("id"), QStringLiteral("native-fixture")},
+        {QStringLiteral("name"), QStringLiteral("隔离分类")},
+        {QStringLiteral("scope"), arguments.at(2)}, {QStringLiteral("revision"), 0}};
+    const auto denied = service.saveCategory(profile, scope, category, description.identity, false);
+    require(!denied.ok && denied.code == QStringLiteral("offline_unproven"),
+        QStringLiteral("production bridge accepted unproven write: ") + denied.code + u' ' + denied.error);
+    const auto saved = service.saveCategory(profile, scope, category, description.identity);
+    require(saved.ok, QStringLiteral("production write failed: ") + saved.code + u' ' + saved.error);
+    const auto conflict = service.saveCategory(profile, scope, category, description.identity);
+    require(!conflict.ok && conflict.mode == ServiceMode::Conflict,
+        QStringLiteral("production stale revision did not conflict: ") + conflict.code + u' ' + conflict.error);
+    const auto library = service.listLibrary(profile, scope, {}, description.identity);
+    require(library.ok && !library.result.toObject().value(QStringLiteral("categories")).toArray().isEmpty(),
+        QStringLiteral("production library did not return saved category: ") + library.error);
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
 {
     QCoreApplication application(argc, argv);
     try {
+        if (application.arguments().value(1) == QStringLiteral("--production-bridge")) {
+            testProductionBridge(application.arguments());
+            return EXIT_SUCCESS;
+        }
         testScopeAndIdentity();
         testModelDescribeAndWriteIdentity();
         testLoraOnlineAndNoFallback();
         testLoraOfflineSerializationAndTimeout();
+        testEnvironmentOperationGate();
         testValidationAndEvents();
         testRealProcessStdinAndTimeouts();
         testLocalEnvironmentPortAndLease();
         testDefaultHttpTransport();
         testFileImportAndSharedFolders();
+        testDroppedModelLease();
         std::cout << "all business models tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

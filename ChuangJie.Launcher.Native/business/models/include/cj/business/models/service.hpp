@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cj/business/models/bridge.hpp"
+#include "cj/business/models/files.hpp"
 
 #include <QJsonObject>
 #include <QJsonValue>
@@ -162,6 +163,15 @@ public:
         bool offlineAllowed = true,
         std::atomic_bool* cancel = nullptr);
 
+    ServiceResult moveDroppedFiles(const BridgeEnvironment& environment,
+        LibraryScope scope,
+        const QString& installationRoot,
+        const QString& category,
+        const QJsonValue& expectedIdentity,
+        const QStringList& files,
+        FileMoveBatch& batch,
+        std::atomic_bool* cancel = nullptr);
+
 private:
     struct PreparedCall {
         LibraryScope scope = LibraryScope::Lora;
@@ -171,7 +181,8 @@ private:
 
     ServiceResult executePrepared(const BridgeEnvironment& environment,
         const PreparedCall& call,
-        std::atomic_bool* cancel);
+        std::atomic_bool* cancel,
+        bool gateHeld = false);
     ServiceResult executeLoraPrepared(const BridgeEnvironment& environment,
         const BridgeRequest& request,
         const QJsonValue& localIdentity,

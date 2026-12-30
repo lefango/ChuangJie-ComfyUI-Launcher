@@ -431,7 +431,9 @@ BridgeResponse BridgeClient::invokeLocal(const BridgeEnvironment& environment,
     if (!request.expectedIdentity.isUndefined())
         payload.insert(QStringLiteral("expectedIdentity"), request.expectedIdentity);
 
-    const bool offlineAllowed = environment_.canProvideOfflineProof(environment.comfyPath);
+    const bool offlineAllowed = request.offlineAllowed && environment_.canProvideOfflineProof(environment.comfyPath);
+    const bool mayWrite = isWriteOperation(request.operation)
+        || (offlineAllowed && request.operation == QStringLiteral("library"));
     payload.insert(QStringLiteral("offlineProof"), QJsonObject{
         {QStringLiteral("parentPid"), environment_.currentProcessId()},
         {QStringLiteral("state"), offlineAllowed ? QStringLiteral("stopped") : QStringLiteral("unknown")},
@@ -455,23 +457,21 @@ BridgeResponse BridgeClient::invokeLocal(const BridgeEnvironment& environment,
         {QStringLiteral("PYTHONDONTWRITEBYTECODE"), QStringLiteral("1")},
     };
     invocation.standardInput = input;
-    invocation.cancelOnRequest = !isWriteOperation(request.operation);
+    invocation.cancelOnRequest = !mayWrite;
 
-    const std::chrono::milliseconds timeout = isWriteOperation(request.operation)
-        ? timeouts_.write
-        : timeouts_.read;
+    const std::chrono::milliseconds timeout = mayWrite ? timeouts_.write : timeouts_.read;
     const ProcessOutcome outcome = process_.run(invocation, cancel, timeout);
     if (outcome.cancelled) {
         response.cancelled = true;
         response.code = QStringLiteral("cancelled");
         response.error = QStringLiteral("操作已取消。");
-        response.uncertainWrite = isWriteOperation(request.operation);
+        response.uncertainWrite = mayWrite;
         return response;
     }
     if (outcome.timedOut) {
         response.timedOut = true;
         response.code = QStringLiteral("timeout");
-        response.uncertainWrite = isWriteOperation(request.operation);
+        response.uncertainWrite = mayWrite;
         response.error = response.uncertainWrite
             ? QStringLiteral("本地服务超时，写入结果尚未确认，草稿已保留；请刷新触发事务恢复，核对资料及文件后重试。")
             : QStringLiteral("本地服务超时。");
@@ -480,7 +480,7 @@ BridgeResponse BridgeClient::invokeLocal(const BridgeEnvironment& environment,
     if (outcome.startFailed) {
         response.transportFailed = true;
         response.code = QStringLiteral("process_start_failed");
-        response.uncertainWrite = isWriteOperation(request.operation);
+        response.uncertainWrite = mayWrite;
         const QString detail = outcome.error.isEmpty()
             ? QString::fromUtf8(outcome.standardError.left(500))
             : outcome.error;
@@ -494,14 +494,14 @@ BridgeResponse BridgeClient::invokeLocal(const BridgeEnvironment& environment,
     if (outcome.outputTooLarge) {
         response.transportFailed = true;
         response.code = QStringLiteral("response_too_large");
-        response.uncertainWrite = isWriteOperation(request.operation);
+        response.uncertainWrite = mayWrite;
         response.error = QStringLiteral("本地服务响应超过安全大小限制。");
         return response;
     }
     if (outcome.exitCode != 0) {
         response.transportFailed = true;
         response.code = QStringLiteral("bridge_error");
-        response.uncertainWrite = isWriteOperation(request.operation);
+        response.uncertainWrite = mayWrite;
         response.error = response.uncertainWrite
             ? QStringLiteral("本地服务异常退出，写入结果尚未确认；请刷新核对资料，草稿已保留。")
             : QStringLiteral("本地服务异常退出。");
@@ -519,7 +519,7 @@ BridgeResponse BridgeClient::invokeLocal(const BridgeEnvironment& environment,
     if (lastLine.isEmpty()) {
         response.transportFailed = true;
         response.code = QStringLiteral("bridge_error");
-        response.uncertainWrite = isWriteOperation(request.operation);
+        response.uncertainWrite = mayWrite;
         response.error = QStringLiteral("本地服务未返回结果：")
             + QString::fromUtf8(outcome.standardError.left(500));
         return response;
@@ -530,7 +530,7 @@ BridgeResponse BridgeClient::invokeLocal(const BridgeEnvironment& environment,
     if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
         response.transportFailed = true;
         response.code = QStringLiteral("bridge_error");
-        response.uncertainWrite = isWriteOperation(request.operation);
+        response.uncertainWrite = mayWrite;
         response.error = QStringLiteral("本地服务返回了无效的 JSON 结果。");
         return response;
     }
@@ -538,7 +538,7 @@ BridgeResponse BridgeClient::invokeLocal(const BridgeEnvironment& environment,
     if (!envelope.value(QStringLiteral("ok")).isBool()) {
         response.transportFailed = true;
         response.code = QStringLiteral("bridge_error");
-        response.uncertainWrite = isWriteOperation(request.operation);
+        response.uncertainWrite = mayWrite;
         response.error = QStringLiteral("本地服务结果缺少 ok 字段。");
         return response;
     }
@@ -549,7 +549,8 @@ BridgeResponse BridgeClient::invokeLocal(const BridgeEnvironment& environment,
     }
     response.error = envelope.value(QStringLiteral("error")).toString(QStringLiteral("本地操作失败"));
     response.code = bridgeErrorCode(envelope.value(QStringLiteral("code")).toString());
-    response.uncertainWrite = isWriteOperation(request.operation);
+    response.uncertainWrite = mayWrite && (response.code == QStringLiteral("bridge_error")
+        || response.code == QStringLiteral("storage_error"));
     return response;
 }
 

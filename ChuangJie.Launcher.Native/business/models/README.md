@@ -42,8 +42,8 @@ target_link_libraries(your_target PRIVATE cj::business::models)
 ```
 
 `cj_business_models` 是 `STATIC` 库，公开链接 `Qt6::Core` 与 `Qt6::Network`；
-Windows 下私有链接 `Iphlpapi`。目录只在本模块作为顶层工程时注册
-`ChuangJie.Business.Models.Tests`，作为子目录不会污染宿主 CTest。
+Windows 下私有链接 `Iphlpapi`。独立模块工程和业务聚合工程均注册
+`ChuangJie.Business.Models.Tests`，宿主子目录默认仅提供库目标。
 
 ## C++ 调用示例
 
@@ -115,7 +115,7 @@ stderr 诊断、请求/响应大小上限、读/写超时、取消、`expectedId
 | --- | --- |
 | `lora.request`，`scope=lora`，`operation=describe/library/lora/category/covers/cover/...` | `ModelsService::execute` 或对应的 `describe`、`listLibrary`、`saveLoraMetadata`、`saveCategory`、`uploadCover`、`readCover` |
 | `lora.request`，`scope=model/clip/vae`，`operation=describe/library/model/category/covers/cover/prepare-folder` | `ModelsService::execute`，或 `describe`、`listLibrary`、`saveModelMetadata`、`saveCategory`、`uploadCover`、`readCover`、`prepareFolder` |
-| `models.move`，`environmentId/scope/category/expectedIdentity`，WebView 附加文件对象 | 先检查停机与 `expectedIdentity`，调用 `prepareFolder` 取得 `parts`，再调用 `ModelFileMover::moveFiles` |
+| `models.move`，`environmentId/scope/category/expectedIdentity`，可信拖放文件列表 | `ModelsService::moveDroppedFiles` 串行准备分类、取得环境租约、复核身份和停机，逐项移动并返回结果 |
 | 结果事件 `lora.result` / `model.result` | 由 `ServiceResult` 映射 `ok/result/error/code/mode/identity`；另监听 `ServiceEvent` 记录开始/完成/失败 |
 | 文件移动完成事件 `models.moved` | `FileMoveBatch` 中 `moved` 与逐文件 `outcomes` |
 
@@ -176,8 +176,9 @@ delete-lora-file, relink, organize, organize-preview`。
 - **运行中 ComfyUI**：模型写入在端口监听时返回 `server_running`，且不获取租约、
   不访问 HTTP；模型只读仍可浏览。LoRA 在端口监听时优先在线，在线 identity 不匹配
   或 HTTP 失败时直接报错，不回退离线写入。
-- **多环境与串行化**：每个环境独立 `BridgeEnvironment` 与 identity；同一环境的写入
-  使用进程内 `EnvironmentOperationGate` 和 `EnvironmentPort::acquireEnvironmentLease`。
+- **多环境与串行化**：每个环境独立 `BridgeEnvironment` 与 identity。同一规范路径的写入与
+  可能执行恢复的 `library` 使用 `EnvironmentOperationGate` 串行，Python 子进程持有跨进程锁。
+  `moveDroppedFiles` 在子进程完成分类准备后取得跨进程锁，保障原生文件移动期间的环境独占。
   共享 `mods` 目录通过 `shared::ensure` 创建并生成
   `mods/chuangjie_extra_model_paths.yaml`，路径来自 `shared::extraModelPathArguments`。
 - **环境租约**：`LocalEnvironment` 使用 `<comfyPath>/.chuangjie-lora-environment.lock`
@@ -218,12 +219,13 @@ delete-lora-file, relink, organize, organize-preview`。
 - 真实 `QTcpServer` 经 `DefaultHttpPort` 验证 HTTP 请求、identity 头与响应解析。
 - 真实 `QTcpServer` 验证 `LocalEnvironment::isListening` 的 IPv4/IPv6 loopback 与通配监听。
 - 真实 `LocalEnvironment` 锁文件验证 1 字节初始化、竞争拒绝与释放后重新获取。
+  真实 Python 子进程验证可自行获取同一个字节锁，模型拖放测试验证租约失败会保留源文件。
 - 临时目录验证共享 `mods`、YAML、分类移动、同名冲突与路径穿越拒绝。
 - 独立 consumer 工程以 `add_subdirectory` 引入本目录并链接 `cj::business::models`，
   构建和运行通过。
 
-测试中的 `FakeProcess`/`FakeHttp`/`FakeEnvironment` 仅用于 `ModelsService` 身份、运行中
-写保护、在线不回退、事件和租约次数断言；它们不执行生产 `lora_bridge.py` 或
-`model_bridge.py`。本次未运行真实 ComfyUI、真实共享 Python 服务、安装包、C# 宿主或
-发布链，也未使用日常 ComfyUI、真实凭证或生产路径。真实 Python 测试只运行临时 fixture
-脚本，不能替代完整 `bridge/tests/test_*_bridge.py` 的共享服务集成验收。
+可设置 `CJ_BRIDGE_FIXTURE_SOURCE` 指向独立节点源码的 `lora` 服务目录，启用
+`ChuangJie.Business.Models.ProductionBridge`。测试复用现有 Python 测试的隔离夹具，
+让 C++ 客户端通过两份原版脚本验证停机证明、分类保存、旧 revision 冲突和资料列表。
+本次两份原版 Python 测试另通过 35 项，跳过需要真实 ComfyUI 路径及 Windows venv
+redirector 夹具的 2 项。

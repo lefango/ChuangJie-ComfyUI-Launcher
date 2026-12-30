@@ -52,40 +52,52 @@ endif()
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     include(CTest)
-    if(BUILD_TESTING)
-        find_package(Python3 COMPONENTS Interpreter)
-        set(CJ_MODELS_TEST_EXECUTABLE "${CMAKE_BINARY_DIR}/bin/ChuangJie.Business.Models.Tests.exe")
-        if(NOT WIN32)
-            set(CJ_MODELS_TEST_EXECUTABLE "${CMAKE_BINARY_DIR}/bin/ChuangJie.Business.Models.Tests")
-        endif()
-        add_executable(ChuangJie.Business.Models.Tests
-            "${CJ_MODELS_ROOT}/tests/models_tests.cpp"
+endif()
+
+if(BUILD_TESTING AND (CJ_BUSINESS_STANDALONE OR CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR))
+    find_package(Python3 COMPONENTS Interpreter)
+    set(CJ_MODELS_TEST_EXECUTABLE "${CMAKE_BINARY_DIR}/bin/ChuangJie.Business.Models.Tests.exe")
+    if(NOT WIN32)
+        set(CJ_MODELS_TEST_EXECUTABLE "${CMAKE_BINARY_DIR}/bin/ChuangJie.Business.Models.Tests")
+    endif()
+    add_executable(ChuangJie.Business.Models.Tests
+        "${CJ_MODELS_ROOT}/tests/models_tests.cpp"
+    )
+    target_link_libraries(ChuangJie.Business.Models.Tests PRIVATE cj_business_models)
+    target_compile_features(ChuangJie.Business.Models.Tests PRIVATE cxx_std_23)
+    if(MSVC)
+        target_compile_options(ChuangJie.Business.Models.Tests PRIVATE /utf-8 /W4)
+    else()
+        target_compile_options(ChuangJie.Business.Models.Tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    set_target_properties(ChuangJie.Business.Models.Tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
+    if(Python3_Interpreter_FOUND)
+        target_compile_definitions(ChuangJie.Business.Models.Tests PRIVATE
+            CJ_MODELS_TEST_PYTHON="${Python3_EXECUTABLE}"
+            CJ_MODELS_REPOSITORY_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../../.."
         )
-        target_link_libraries(ChuangJie.Business.Models.Tests PRIVATE cj_business_models)
-        target_compile_features(ChuangJie.Business.Models.Tests PRIVATE cxx_std_23)
-        if(MSVC)
-            target_compile_options(ChuangJie.Business.Models.Tests PRIVATE /utf-8 /W4)
-        else()
-            target_compile_options(ChuangJie.Business.Models.Tests PRIVATE -Wall -Wextra -Wpedantic)
-        endif()
-        set_target_properties(ChuangJie.Business.Models.Tests PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-        )
-        if(Python3_Interpreter_FOUND)
-            target_compile_definitions(ChuangJie.Business.Models.Tests PRIVATE
-                CJ_MODELS_TEST_PYTHON="${Python3_EXECUTABLE}"
-                CJ_MODELS_REPOSITORY_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../../.."
-            )
-        endif()
-        add_test(
-            NAME ChuangJie.Business.Models.Tests
+    endif()
+    add_test(
+        NAME ChuangJie.Business.Models.Tests
+        COMMAND ${CMAKE_COMMAND} -E env
+            "PATH=$<TARGET_FILE_DIR:Qt6::Core>;$ENV{PATH}"
+            $<TARGET_FILE:ChuangJie.Business.Models.Tests>
+    )
+    set_tests_properties(ChuangJie.Business.Models.Tests PROPERTIES
+        TIMEOUT 180
+    )
+    set(CJ_BRIDGE_FIXTURE_SOURCE "$ENV{CJ_BRIDGE_FIXTURE_SOURCE}" CACHE PATH
+        "Read-only source tree of the installed Python lora service for isolated integration tests")
+    if(CJ_BRIDGE_FIXTURE_SOURCE)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        add_test(NAME ChuangJie.Business.Models.ProductionBridge
             COMMAND ${CMAKE_COMMAND} -E env
                 "PATH=$<TARGET_FILE_DIR:Qt6::Core>;$ENV{PATH}"
-                $<TARGET_FILE:ChuangJie.Business.Models.Tests>
-        )
-        set_tests_properties(ChuangJie.Business.Models.Tests PROPERTIES
-            TIMEOUT 180
-        )
+                "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/production_bridge.py"
+                "${CJ_BRIDGE_FIXTURE_SOURCE}" $<TARGET_FILE:ChuangJie.Business.Models.Tests>)
+        set_tests_properties(ChuangJie.Business.Models.ProductionBridge PROPERTIES TIMEOUT 180)
     endif()
 endif()
 
