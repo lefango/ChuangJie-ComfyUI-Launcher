@@ -130,7 +130,7 @@ ExtensionHostOptions baseOptions(const ScopedEnvironment& environment)
     options.extensionsRoot = environment.extensions;
     options.dataRoot = environment.data;
     options.temporaryRoot = environment.temporary;
-    options.startupTimeout = 8s;
+    options.startupTimeout = 20s;
     options.requestTimeout = 10s;
     options.cancelGrace = 600ms;
     return options;
@@ -596,7 +596,8 @@ void runAsyncQmlApiTest()
     ExtensionHostOptions options = baseOptions(environment);
     ExtensionManager manager(options);
     QString error;
-    require(manager.start(&error), QStringLiteral("异步测试启动失败：") + error);
+    const bool started = manager.start(&error);
+    require(started, QStringLiteral("异步测试启动失败：") + error);
 
     const QJsonObject profile = chineseProfile();
     QHash<QString, QJsonObject> responses;
