@@ -51,3 +51,11 @@ if(BUILD_TESTING AND (CJ_BUSINESS_STANDALONE OR CMAKE_SOURCE_DIR STREQUAL CMAKE_
     )
     set_tests_properties(ChuangJie.Launcher.Business.Ai.Tests PROPERTIES TIMEOUT 120)
 endif()
+
+include(GNUInstallDirs)
+install(TARGETS ChuangJie.Launcher.Business.Ai
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+)
+install(DIRECTORY include/cj
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+)

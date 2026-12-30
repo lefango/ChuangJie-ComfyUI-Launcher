@@ -4,7 +4,7 @@
 
 ## 构建
 
-在 MSVC x64 开发环境中运行，`$qt` 指向 Qt 6.12.1 的 msvc2022_64 目录。扩展兼容宿主需要 .NET 10 SDK。独立验收的输出和临时文件放在工作树的 `.runtime`。
+在 MSVC x64 开发环境中运行，`$qt` 指向 Qt 6.12.1 的 msvc2022_64 目录。Windows 下默认构建扩展宿主和分享密码兼容程序，需要 .NET 10 SDK。运行两者需要 .NET 10，分享密码兼容程序还需要 ASP.NET Core 10。独立验收的输出和临时文件放在工作树的 `.runtime`。
 
 ```powershell
 cmake -S ChuangJie.Launcher.Native/business -B .runtime/business-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$qt" -DBUILD_TESTING=ON
