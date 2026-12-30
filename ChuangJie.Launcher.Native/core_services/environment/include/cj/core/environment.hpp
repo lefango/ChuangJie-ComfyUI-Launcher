@@ -32,7 +32,8 @@ QJsonObject invoke(
     const QString& operation,
     const QJsonObject& request,
     ProgressCallback progress = {},
-    CancelledCallback cancelled = {});
+    CancelledCallback cancelled = {},
+    WorkflowExecutor executor = {});
 QJsonObject invoke(
     const QJsonObject& request,
     ProgressCallback progress = {},

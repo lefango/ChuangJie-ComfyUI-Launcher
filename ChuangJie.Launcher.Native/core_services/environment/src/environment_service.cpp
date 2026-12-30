@@ -1202,6 +1202,7 @@ QJsonObject rollbackDescriptor(const QJsonObject& workflowResult, const QString&
         {QStringLiteral("owned"), confirmed},
         {QStringLiteral("executorConfirmed"), confirmed},
         {QStringLiteral("token"), token},
+        {QStringLiteral("preservedPaths"), detail::field(rollback, QStringLiteral("PreservedPaths")).toArray()},
         {QStringLiteral("rule"),
          QStringLiteral(
              "Only the executor may remove entries it created after verifying its saved ownership token; "
@@ -1313,7 +1314,7 @@ QJsonObject createFailureWithRollback(
 }
 
 QJsonObject operationCreate(const QJsonObject& request, const ProgressCallback& progress,
-                            const CancelledCallback& cancelled)
+                            const CancelledCallback& cancelled, WorkflowExecutor executor)
 {
     if (cancelled && cancelled()) {
         return detail::errorResponse(QStringLiteral("cancelled"),
@@ -1327,7 +1328,7 @@ QJsonObject operationCreate(const QJsonObject& request, const ProgressCallback& 
     QJsonObject plan = createPlan(request, &profile, &ownershipToken, &workflowId, &code, &message);
     if (plan.isEmpty()) return detail::errorResponse(code, message);
 
-    const WorkflowExecutor executor = currentExecutor();
+    if (!executor) executor = currentExecutor();
     if (!executor) {
         QJsonObject response = detail::errorResponse(
             QStringLiteral("workflow_executor_missing"),
@@ -1577,7 +1578,8 @@ QJsonObject operationCapabilities()
 }
 
 QJsonObject dispatch(const QString& operation, const QJsonObject& request,
-                     const ProgressCallback& progress, const CancelledCallback& cancelled)
+                     const ProgressCallback& progress, const CancelledCallback& cancelled,
+                     WorkflowExecutor executor)
 {
     if (operation == QStringLiteral("environment.capabilities")) {
         return operationCapabilities();
@@ -1589,7 +1591,7 @@ QJsonObject dispatch(const QString& operation, const QJsonObject& request,
         return operationImport(request, progress, cancelled);
     }
     if (operation == QStringLiteral("environment.create")) {
-        return operationCreate(request, progress, cancelled);
+        return operationCreate(request, progress, cancelled, std::move(executor));
     }
     if (operation == QStringLiteral("environment.edit")) {
         return operationEdit(request);
@@ -1644,14 +1646,14 @@ void clearWorkflowExecutor()
 }
 
 QJsonObject invoke(const QString& operation, const QJsonObject& request,
-                   ProgressCallback progress, CancelledCallback cancelled)
+                   ProgressCallback progress, CancelledCallback cancelled, WorkflowExecutor executor)
 {
     if (operation.trimmed().isEmpty()) {
         return detail::errorResponse(QStringLiteral("invalid_operation"),
                                      QStringLiteral("operation must not be empty"));
     }
     try {
-        return withOperation(dispatch(operation, request, progress, cancelled), operation);
+        return withOperation(dispatch(operation, request, progress, cancelled, std::move(executor)), operation);
     } catch (const std::exception& error) {
         return withOperation(
             detail::errorResponse(QStringLiteral("internal_error"),

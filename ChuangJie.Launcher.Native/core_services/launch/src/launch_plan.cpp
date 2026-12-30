@@ -1018,8 +1018,15 @@ QJsonObject buildPlan(const QJsonObject& request, bool prepareFiles)
         }
     }
 
-    // SageAttention overlay: explicit, verified-by-owner input; no ComfyUI venv mutation.
-    const QJsonValue sageValue = field(request, QStringLiteral("SageAttention"));
+    QJsonValue sageValue = field(request, QStringLiteral("SageAttention"));
+    const bool useSavedSage = sageValue.isUndefined() && requiresSageAttention;
+    if (useSavedSage) {
+        const QJsonObject saved = field(profile.source, QStringLiteral("SageAttention")).toObject();
+        const QString savedPython = field(saved, QStringLiteral("PythonPath")).toString();
+        if (!savedPython.isEmpty() && samePathText(savedPython, profile.pythonPath)) {
+            sageValue = saved;
+        }
+    }
     bool sageOverlayApplied = false;
     QString sageOverlayPath;
     if (sageValue.isObject()) {
@@ -1033,8 +1040,9 @@ QJsonObject buildPlan(const QJsonObject& request, bool prepareFiles)
         if (!sageOverlayPath.isEmpty() && !QFileInfo(sageOverlayPath).isAbsolute()) {
             return errorResponse(QStringLiteral("invalid_path"), QStringLiteral("sageAttention.overlayPath must be absolute"));
         }
-        if (!sageOverlayPath.isEmpty() && !launcherRoot.isEmpty()
-            && !paths::isWithin(sageOverlayPath, QDir(launcherRoot).filePath(QStringLiteral("tools/attention")))) {
+        const QString overlayOwner = useSavedSage && launcherRoot.isEmpty() ? profile.rootPath : launcherRoot;
+        if (!sageOverlayPath.isEmpty() && !overlayOwner.isEmpty()
+            && !paths::isWithin(sageOverlayPath, QDir(overlayOwner).filePath(QStringLiteral("tools/attention")))) {
             return errorResponse(QStringLiteral("invalid_path"), QStringLiteral("sageAttention.overlayPath must be under launcherRoot/tools/attention"));
         }
         if (available && !sageOverlayPath.isEmpty() && QFileInfo(sageOverlayPath).isDir()) {

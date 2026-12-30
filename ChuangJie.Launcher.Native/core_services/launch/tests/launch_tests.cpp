@@ -225,6 +225,24 @@ void testPlanArgumentsAndPreparation()
               .value(QStringLiteral("required")).toBool());
     CHECK(plan.value(QStringLiteral("attention")).toObject()
               .value(QStringLiteral("overlayApplied")).toBool());
+    auto savedRequest = request;
+    savedRequest.remove(QStringLiteral("SageAttention"));
+    auto savedProfile = profile;
+    const QJsonObject savedSage{{QStringLiteral("Available"), true},
+        {QStringLiteral("PythonPath"), python}, {QStringLiteral("OverlayPath"), sage}};
+    savedProfile.insert(QStringLiteral("SageAttention"), savedSage);
+    savedRequest.insert(QStringLiteral("Profile"), savedProfile);
+    auto savedPlan = cj::launch_control::invoke(QStringLiteral("launch.plan"), savedRequest);
+    CHECK(savedPlan.value(QStringLiteral("attention")).toObject()
+              .value(QStringLiteral("overlayApplied")).toBool());
+    auto staleSage = savedSage;
+    staleSage.insert(QStringLiteral("PythonPath"), QDir(root).filePath(QStringLiteral("old/python.exe")));
+    savedProfile.insert(QStringLiteral("SageAttention"), staleSage);
+    savedRequest.insert(QStringLiteral("Profile"), savedProfile);
+    savedPlan = cj::launch_control::invoke(QStringLiteral("launch.plan"), savedRequest);
+    CHECK(savedPlan.value(QStringLiteral("ok")).toBool());
+    CHECK(!savedPlan.value(QStringLiteral("attention")).toObject()
+               .value(QStringLiteral("overlayApplied")).toBool());
     CHECK(plan.value(QStringLiteral("readyTimeoutMs")).toInt() == 1234);
     CHECK(plan.value(QStringLiteral("lora")).toObject()
               .value(QStringLiteral("lockPath")).toString()
