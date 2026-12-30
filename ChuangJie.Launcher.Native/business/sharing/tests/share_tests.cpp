@@ -453,13 +453,21 @@ void testHttpAndService(const QString& root, const QString& staticDirectory)
     require(head.headers.contains("x-share-relay-grant") && head.headers.contains("x-share-relays"),
         QStringLiteral("relay offer missing"));
     const QByteArray tag = head.headers.value("etag");
+    const QByteArray expectedMaterial = bytesFor(QByteArray::fromHex("89504e470d0a1a0a"), 4096, 2);
     HttpResult range = request(origin, "GET", prefix + "/download?id=a",
         {{"Cookie", cookie}, {"Range", "bytes=0-3"}, {"If-Match", tag}});
-    require(range.status == 206 && range.body.size() == 4
+    require(range.status == 206 && range.body == expectedMaterial.left(4)
+        && range.headers.value("etag") == tag
         && range.headers.value("content-range") == "bytes 0-3/4096",
         QStringLiteral("range response failed: ") + QByteArray::number(range.status));
+    const HttpResult remaining = request(origin, "GET", prefix + "/download?id=a",
+        {{"Cookie", cookie}, {"Range", "bytes=4-"}, {"If-Match", tag}});
+    require(remaining.status == 206 && remaining.headers.value("etag") == tag
+        && remaining.headers.value("content-range") == "bytes 4-4095/4096"
+        && range.body + remaining.body == expectedMaterial,
+        QStringLiteral("resumed file ranges did not reconstruct the source"));
     require(request(origin, "GET", prefix + "/download?id=a",
-        {{"Cookie", cookie}, {"Range", "bytes=0-3"}, {"If-Match", "\"stale\""}}).status == 412,
+        {{"Cookie", cookie}, {"Range", "bytes=4-"}, {"If-Match", "\"stale\""}}).status == 412,
         QStringLiteral("stale If-Match accepted"));
     require(request(origin, "GET", prefix + "/download?id=..%2F..%2Fsecret",
         {{"Cookie", cookie}}).status == 404, QStringLiteral("traversal not rejected"));
@@ -520,9 +528,10 @@ void testHttpAndService(const QString& root, const QString& staticDirectory)
         {{"Cookie", cookie}, {"Content-Type", "application/json"}, {"X-Share-Request", "1"}}, parallelBody);
     require(parallel.status == 202, QStringLiteral("parallel archive prepare failed"));
     const QString parallelUrl = QJsonDocument::fromJson(parallel.body).object().value(QStringLiteral("url")).toString();
+    const QByteArray parallelPath = prefix + "/" + parallelUrl.toLatin1();
     HttpResult archiveHead;
     for (int attempt = 0; attempt < 50; ++attempt) {
-        archiveHead = request(origin, "HEAD", prefix + "/" + parallelUrl.toLatin1(), {{"Cookie", cookie}});
+        archiveHead = request(origin, "HEAD", parallelPath, {{"Cookie", cookie}});
         if (archiveHead.status != 202) {
             break;
         }
@@ -530,11 +539,35 @@ void testHttpAndService(const QString& root, const QString& staticDirectory)
         QTimer::singleShot(50, &loop, &QEventLoop::quit);
         loop.exec();
     }
-    require(archiveHead.status == 200 && archiveHead.headers.value("etag").startsWith('"'),
+    const QByteArray archiveTag = archiveHead.headers.value("etag");
+    require(archiveHead.status == 200 && archiveTag.startsWith('"')
+        && archiveHead.headers.value("accept-ranges") == "bytes",
         QStringLiteral("parallel archive not ready"));
-    require(request(origin, "DELETE", prefix + "/" + parallelUrl.toLatin1(), {{"Cookie", cookie}}).status == 204,
+
+    const HttpResult completeArchive = request(origin, "GET", parallelPath,
+        {{"Cookie", cookie}, {"If-Match", archiveTag}});
+    require(completeArchive.status == 200 && completeArchive.headers.value("etag") == archiveTag
+        && completeArchive.body.contains(expectedMaterial), QStringLiteral("complete parallel ZIP download failed"));
+    const qsizetype archiveSize = completeArchive.body.size();
+    const HttpResult archiveFirst = request(origin, "GET", parallelPath,
+        {{"Cookie", cookie}, {"Range", "bytes=0-127"}, {"If-Match", archiveTag}});
+    const HttpResult archiveRemaining = request(origin, "GET", parallelPath,
+        {{"Cookie", cookie}, {"Range", "bytes=128-"}, {"If-Match", archiveTag}});
+    require(archiveFirst.status == 206 && archiveFirst.headers.value("etag") == archiveTag
+        && archiveFirst.headers.value("content-range") == "bytes 0-127/" + QByteArray::number(archiveSize)
+        && archiveRemaining.status == 206 && archiveRemaining.headers.value("etag") == archiveTag
+        && archiveRemaining.headers.value("content-range") == "bytes 128-" + QByteArray::number(archiveSize - 1)
+            + "/" + QByteArray::number(archiveSize)
+        && archiveFirst.body + archiveRemaining.body == completeArchive.body,
+        QStringLiteral("resumed ZIP ranges did not reconstruct the archive"));
+    const HttpResult staleArchive = request(origin, "GET", parallelPath,
+        {{"Cookie", cookie}, {"Range", "bytes=128-"}, {"If-Match", "\"stale\""}});
+    require(staleArchive.status == 412 && staleArchive.headers.value("etag") == archiveTag,
+        QStringLiteral("stale ZIP If-Match accepted"));
+
+    require(request(origin, "DELETE", parallelPath, {{"Cookie", cookie}}).status == 204,
         QStringLiteral("archive release failed"));
-    require(request(origin, "GET", prefix + "/" + parallelUrl.toLatin1(), {{"Cookie", cookie}}).status == 404,
+    require(request(origin, "GET", parallelPath, {{"Cookie", cookie}}).status == 404,
         QStringLiteral("released archive still available"));
 
     require(service.dispatch(QStringLiteral("req-cancel"), QStringLiteral("cancel"),
