@@ -21,6 +21,7 @@ public:
     Q_INVOKABLE QString resolveLocalPath(const QString& virtualUrl) const;
     Q_INVOKABLE bool isSupportedUrl(const QString& virtualUrl) const;
     Q_INVOKABLE QVariantMap prepareCover(const QUrl& selectedFile) const;
+    Q_INVOKABLE QVariantMap prepareMaterialImage(const QUrl& selectedFile) const;
 
 private:
     [[nodiscard]] QString resolve(const QString& virtualUrl) const;

@@ -36,8 +36,10 @@ Item {
     property string statusMessage: ""
     property string query: ""
     property string categoryId: ""
-    property string localImageUrl: ""
+    property string localImageName: ""
     property string localImageError: ""
+    property var pendingUploadUrls: []
+    property string pendingUploadCategory: ""
     property var categoryDraft: null
     property var materialDraft: null
     property var deleteDraft: null
@@ -134,11 +136,11 @@ Item {
             if (page.materialSelected(shareSelection, materials[index])) count += 1
         return count
     }
-    readonly property var activeMaterialDraftCover: {
+    readonly property string activeMaterialDraftCover: {
         if (materialDraft && materialDraft.cover) return String(materialDraft.cover)
         return ""
     }
-    readonly property var activeCategoryDraftCover: {
+    readonly property string activeCategoryDraftCover: {
         if (categoryDraft && categoryDraft.cover) return String(categoryDraft.cover)
         return ""
     }
@@ -150,8 +152,11 @@ Item {
         return JSON.parse(JSON.stringify(value === undefined ? null : value))
     }
     function resolvedMediaUrl(url) {
-        if (!url || !mediaResolver || !mediaResolver.resolveUrl) return ""
-        const resolved = mediaResolver.resolveUrl(String(url))
+        if (!url) return ""
+        const source = String(url)
+        if (/^data:image\/(png|jpeg|webp|gif|bmp|avif);base64,/.test(source)) return source
+        if (!mediaResolver) return ""
+        const resolved = mediaResolver.resolveUrl(source)
         return resolved ? String(resolved) : ""
     }
     function categoryById(id) {
@@ -193,8 +198,7 @@ Item {
             if (scope.indexOf(String(materials[index].categoryId || "")) >= 0) count += 1
         return count
     }
-    function applyOperation(target, operation, body) {
-        const next = clone(target)
+    function applyOperation(next, operation, body) {
         if (operation === "category.save") {
             next.categories = next.categories.filter(function(item) { return String(item.id) !== String(body.id) })
             next.categories.push({
@@ -220,7 +224,6 @@ Item {
         } else if (operation === "material.delete") {
             next.materials = next.materials.filter(function(item) { return String(item.id) !== String(body.id) })
         }
-        return next
     }
     function categoryScopeIdsFor(list, id) {
         const result = [String(id || "")]
@@ -239,17 +242,17 @@ Item {
         return result
     }
     function rebuildLibrary() {
-        let next = clone(confirmedLibrary)
+        const next = clone(confirmedLibrary)
         for (let index = 0; index < operationQueue.length; ++index) {
             const item = operationQueue[index]
-            next = applyOperation(next, item.operation, item.body)
+            applyOperation(next, item.operation, item.body)
         }
         library = next
     }
     function sendRequest(operation, body, revision, callback) {
         const requestId = newId("materials")
         const pending = pendingRequests
-        pending[requestId] = { "callback": callback, "operation": operation }
+        pending[requestId] = { "callback": callback, "command": "materials.request", "resultType": "materials.result" }
         pendingRequests = pending
         const payload = {
             "requestId": requestId,
@@ -259,9 +262,11 @@ Item {
         if (revision !== undefined && revision !== null) payload.revision = revision
         if (!adapter.sendCommand("materials.request", payload)) {
             const next = pendingRequests
-            delete next[requestId]
-            pendingRequests = next
-            callback(false, null, "未能提交素材库请求。")
+            if (Object.prototype.hasOwnProperty.call(next, requestId)) {
+                delete next[requestId]
+                pendingRequests = next
+                callback(false, null, "未能提交素材库请求。")
+            }
             return false
         }
         return true
@@ -319,7 +324,7 @@ Item {
             notify("素材库正在读取，请稍后再操作。")
             return false
         }
-        operationQueue = operationQueue.concat([{ "operation": operation, "body": clone(body) }])
+        operationQueue = operationQueue.concat([{ "operation": operation, "body": body }])
         syncError = ""
         statusMessage = ""
         rebuildLibrary()
@@ -399,7 +404,7 @@ Item {
             "cover": null,
             "editing": false
         }
-        localImageUrl = ""
+        localImageName = ""
         localImageError = ""
     }
     function openEditCategory(category) {
@@ -411,7 +416,7 @@ Item {
             "cover": category.cover || null,
             "editing": true
         }
-        localImageUrl = ""
+        localImageName = ""
         localImageError = ""
     }
     function saveCategory() {
@@ -448,23 +453,64 @@ Item {
             "cover": item.cover || null,
             "editing": true
         }
-        localImageUrl = ""
+        localImageName = ""
         localImageError = ""
     }
-    function openUploadMaterial() {
+    function openUploadMaterial(destination) {
         materialDraft = {
             "id": newId("material"),
             "name": "",
-            "categoryId": categoryId,
+            "categoryId": destination === undefined ? categoryId : destination,
             "note": "",
             "cover": null,
             "editing": false
         }
-        localImageUrl = ""
+        localImageName = ""
         localImageError = ""
+    }
+    function applyLocalImage(selection, forMaterial) {
+        const draft = forMaterial ? materialDraft : categoryDraft
+        if (!draft) return
+        localImageError = String(selection.error || "")
+        if (!selection.dataUrl) return
+        localImageName = String(selection.name)
+        const next = Object.assign({}, draft, { "cover": selection.dataUrl })
+        if (forMaterial) {
+            if (!next.editing && !String(next.name || "").trim())
+                next.name = localImageName.replace(/\.[^.]+$/, "").slice(0, 120).trim() || "未命名素材"
+            materialDraft = next
+        } else {
+            categoryDraft = next
+        }
+    }
+    function clearCategoryCover() {
+        if (!categoryDraft) return
+        categoryDraft = Object.assign({}, categoryDraft, { "cover": null })
+        localImageName = ""
+        localImageError = ""
+    }
+    function openNextDroppedImage() {
+        const files = pendingUploadUrls
+        for (let index = 0; index < files.length; ++index) {
+            const selection = mediaResolver.prepareMaterialImage(files[index])
+            if (!selection.dataUrl) {
+                notify(String(selection.error))
+                continue
+            }
+            pendingUploadUrls = files.slice(index + 1)
+            openUploadMaterial(pendingUploadCategory)
+            applyLocalImage(selection, true)
+            return true
+        }
+        pendingUploadUrls = []
+        return false
     }
     function saveMaterial() {
         if (!materialDraft) return
+        if (!materialDraft.editing && !materialDraft.cover) {
+            notify(localImageError || "请选择要上传的图片。")
+            return
+        }
         const name = String(materialDraft.name || "").trim()
         if (!name) {
             notify("请输入素材名称。")
@@ -479,10 +525,6 @@ Item {
                 return
             }
         }
-        if (localImageUrl.length > 0 && localImageError.length > 0) {
-            notify(localImageError)
-            return
-        }
         const body = {
             "id": String(materialDraft.id || ""),
             "name": name,
@@ -490,7 +532,7 @@ Item {
             "note": String(materialDraft.note || ""),
             "cover": materialDraft.cover ? String(materialDraft.cover) : ""
         }
-        if (enqueue("material.save", body)) materialDraft = null
+        if (enqueue("material.save", body) && !openNextDroppedImage()) materialDraft = null
     }
     function askDeleteCategory(category) {
         if (!category) return
@@ -593,14 +635,15 @@ Item {
                     if (callback) callback(null)
                 }
             },
-            "operation": "shares." + action
+            "command": "shares.request",
+            "resultType": "shares.result"
         }
         pendingRequests = pending
         if (!adapter.sendCommand("shares.request", {
                 "requestId": requestId,
                 "action": action,
                 "body": body || ({})
-            })) {
+            }) && Object.prototype.hasOwnProperty.call(pendingRequests, requestId)) {
             const next = pendingRequests
             delete next[requestId]
             pendingRequests = next
@@ -699,39 +742,30 @@ Item {
         return selected > 0 ? selected + " 张单独选择" : "按分类选择"
     }
 
-    onActiveChanged: if (active && !initialized) initializeMaterials()
-    Component.onCompleted: if (active) initializeMaterials()
+    function initializeIfActive() {
+        if (active && !initialized) initializeMaterials()
+    }
+    onActiveChanged: if (active) Qt.callLater(page.initializeIfActive)
+    Component.onCompleted: if (active) Qt.callLater(page.initializeIfActive)
 
     Connections {
         target: page.adapter
         function onEventReceived(event) {
             const type = String(event.type || "")
-            if (type === "toast"
-                    && ["unsupported_command", "invalid_payload", "identity_mismatch",
-                        "environment_switching"].indexOf(String(event.code || "")) >= 0) {
-                if (page.initializing) {
-                    page.initializing = false
-                    page.syncError = String(event.message || "当前宿主未实现素材库读取。")
-                }
-                if (page.shareBusy) {
-                    page.shareBusy = false
-                    page.shareError = String(event.message || "当前宿主未实现素材分享。")
-                }
-                page.pendingRequests = ({})
-                page.operationQueue = []
-                page.flushing = false
-                return
-            }
-            if (type !== "materials.result" && type !== "shares.result") return
             const requestId = String(event.requestId || "")
             if (!Object.prototype.hasOwnProperty.call(page.pendingRequests, requestId)) return
             const entry = page.pendingRequests[requestId]
+            const rejected = type === "toast" && event.command === entry.command
+                    && ["unsupported_command", "invalid_payload", "identity_mismatch",
+                        "environment_switching"].indexOf(String(event.code || "")) >= 0
+            if (type !== entry.resultType && !rejected) return
             const pending = page.pendingRequests
             delete pending[requestId]
             page.pendingRequests = pending
-            if (!entry || typeof entry.callback !== "function") return
-            if (event.ok === true) entry.callback(true, event, "")
-            else entry.callback(false, null, String(event.error || (type === "shares.result" ? "分享操作失败。" : "素材库操作失败。")))
+            if (typeof entry.callback !== "function") return
+            if (!rejected && event.ok === true) entry.callback(true, event, "")
+            else entry.callback(false, null, String(event.error || event.message
+                                || (entry.resultType === "shares.result" ? "分享操作失败。" : "素材库操作失败。")))
         }
     }
 
@@ -740,10 +774,7 @@ Item {
         title: "选择素材图片"
         fileMode: FileDialog.OpenFile
         nameFilters: ["图片 (*.png *.jpg *.jpeg *.webp *.gif *.bmp *.avif)", "所有文件 (*)"]
-        onAccepted: {
-            page.localImageUrl = String(selectedFile)
-            page.localImageError = "当前 Qt 宿主尚未提供本地文件读取桥，无法把本地图片编码后写入素材库；可先保存名称与备注，或待媒体桥接入后再替换图片。"
-        }
+        onAccepted: page.applyLocalImage(page.mediaResolver.prepareMaterialImage(selectedFile), true)
     }
 
     FileDialog {
@@ -751,25 +782,30 @@ Item {
         title: "选择分类封面"
         fileMode: FileDialog.OpenFile
         nameFilters: ["图片 (*.png *.jpg *.jpeg *.webp *.gif *.bmp *.avif)", "所有文件 (*)"]
-        onAccepted: {
-            page.localImageUrl = String(selectedFile)
-            page.localImageError = "当前 Qt 宿主尚未提供本地文件读取桥，无法把本地图片编码后写入素材库。"
-        }
+        onAccepted: page.applyLocalImage(page.mediaResolver.prepareMaterialImage(selectedFile), false)
     }
 
     DropArea {
+        objectName: "materialsFileDropArea"
         anchors.fill: parent
         z: 40
-        keys: ["text/uri-list"]
+        enabled: page.active && !page.materialDraft && !page.categoryDraft
         onEntered: function(drag) {
-            if (drag.hasUrls) drag.acceptProposedAction()
+            if (drag.hasUrls && (drag.supportedActions & Qt.CopyAction))
+                drag.accept(Qt.CopyAction)
+            else
+                drag.accepted = false
         }
         onDropped: function(drop) {
-            if (!drop.hasUrls || drop.urls.length === 0) return
-            page.localImageUrl = String(drop.urls[0])
-            page.localImageError = "当前 Qt 宿主尚未提供本地文件读取桥，无法直接导入拖入图片；已选路径可用于后续媒体桥接入。"
-            if (!page.materialDraft) page.openUploadMaterial()
-            drop.acceptProposedAction()
+            if (!drop.hasUrls || drop.urls.length === 0 || !(drop.supportedActions & Qt.CopyAction)) return
+            if (!page.ready) {
+                page.notify("素材库正在读取，请稍后再导入图片。")
+                return
+            }
+            drop.accept(Qt.CopyAction)
+            page.pendingUploadUrls = Array.from(drop.urls)
+            page.pendingUploadCategory = page.categoryId
+            page.openNextDroppedImage()
         }
     }
 
@@ -1243,7 +1279,7 @@ Item {
 
         onClosed: {
             page.categoryDraft = null
-            page.localImageUrl = ""
+            page.localImageName = ""
             page.localImageError = ""
         }
 
@@ -1281,15 +1317,36 @@ Item {
             }
             RowLayout {
                 spacing: 8
+                Image {
+                    id: categoryCoverPreview
+                    objectName: "materialCategoryCoverPreview"
+                    Layout.preferredWidth: 64
+                    Layout.preferredHeight: 64
+                    visible: page.activeCategoryDraftCover.length > 0
+                    source: page.resolvedMediaUrl(page.activeCategoryDraftCover)
+                    sourceSize.width: 128
+                    sourceSize.height: 128
+                    fillMode: Image.PreserveAspectFit
+                    cache: false
+                    asynchronous: true
+                }
                 CjButton {
                     theme: page.theme
                     compact: true
                     text: "选择封面图片"
                     onClicked: categoryImageDialog.open()
                 }
+                CjButton {
+                    theme: page.theme
+                    compact: true
+                    visible: page.activeCategoryDraftCover.length > 0
+                    text: "移除封面"
+                    onClicked: page.clearCategoryCover()
+                }
                 Text {
                     Layout.fillWidth: true
-                    text: page.localImageUrl.length > 0 ? page.localImageUrl
+                    text: categoryCoverPreview.status === Image.Loading ? "正在加载预览…"
+                          : page.localImageName.length > 0 ? page.localImageName
                           : page.categoryDraft && page.categoryDraft.cover ? "已有封面"
                           : "未设置封面"
                     color: page.theme.textFaint
@@ -1299,8 +1356,8 @@ Item {
             }
             Text {
                 Layout.fillWidth: true
-                visible: page.localImageError.length > 0
-                text: page.localImageError
+                visible: text.length > 0
+                text: page.localImageError || (categoryCoverPreview.status === Image.Error ? "无法显示封面预览。" : "")
                 color: page.theme.danger
                 font.pixelSize: 11
                 wrapMode: Text.WordWrap
@@ -1352,7 +1409,8 @@ Item {
 
         onClosed: {
             page.materialDraft = null
-            page.localImageUrl = ""
+            page.pendingUploadUrls = []
+            page.localImageName = ""
             page.localImageError = ""
         }
 
@@ -1437,6 +1495,19 @@ Item {
             }
             RowLayout {
                 spacing: 8
+                Image {
+                    id: materialPreview
+                    objectName: "materialImagePreview"
+                    Layout.preferredWidth: 96
+                    Layout.preferredHeight: 96
+                    visible: page.activeMaterialDraftCover.length > 0
+                    source: page.resolvedMediaUrl(page.activeMaterialDraftCover)
+                    sourceSize.width: 192
+                    sourceSize.height: 192
+                    fillMode: Image.PreserveAspectFit
+                    cache: false
+                    asynchronous: true
+                }
                 CjButton {
                     theme: page.theme
                     compact: true
@@ -1445,7 +1516,8 @@ Item {
                 }
                 Text {
                     Layout.fillWidth: true
-                    text: page.localImageUrl.length > 0 ? page.localImageUrl
+                    text: materialPreview.status === Image.Loading ? "正在加载预览…"
+                          : page.localImageName.length > 0 ? page.localImageName
                           : page.materialDraft && page.materialDraft.cover ? "已有封面"
                           : "未选择图片"
                     color: page.theme.textFaint
@@ -1455,8 +1527,9 @@ Item {
             }
             Text {
                 Layout.fillWidth: true
-                visible: page.localImageError.length > 0
-                text: page.localImageError
+                visible: text.length > 0
+                text: page.localImageError || page.syncError
+                      || (materialPreview.status === Image.Error ? "无法显示图片预览。" : "")
                 color: page.theme.danger
                 font.pixelSize: 11
                 wrapMode: Text.WordWrap
@@ -1478,13 +1551,14 @@ Item {
                 Item { Layout.fillWidth: true }
                 CjButton {
                     theme: page.theme
-                    text: "取消"
+                    text: page.pendingUploadUrls.length > 0 ? "取消剩余" : "取消"
                     onClicked: materialDialog.close()
                 }
                 CjButton {
                     theme: page.theme
                     tone: "primary"
-                    text: page.materialDraft && page.materialDraft.editing ? "保存素材" : "保存到素材库"
+                    text: page.pendingUploadUrls.length > 0 ? "保存并下一张（剩余 " + page.pendingUploadUrls.length + "）"
+                          : page.materialDraft && page.materialDraft.editing ? "保存素材" : "保存到素材库"
                     onClicked: page.saveMaterial()
                 }
             }

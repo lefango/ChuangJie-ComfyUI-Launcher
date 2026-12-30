@@ -5,16 +5,22 @@
 #include "../MockLauncherBackend.hpp"
 #include "../NativeLauncherBackend.hpp"
 
-#include <QMetaObject>
+#include <QColor>
+#include <QCoreApplication>
 #include <QDir>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QFile>
 #include <QFileInfo>
 #include <QHostAddress>
+#include <QImage>
 #include <QJSEngine>
 #include <QJSValue>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMetaObject>
+#include <QMimeData>
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QSet>
@@ -213,6 +219,67 @@ void LauncherSmoke::testFailureRetryStopAndNavigation()
     QTRY_COMPARE_WITH_TIMEOUT(m_adapter.launchState(), QStringLiteral("Stopped"), 3000);
     QVERIFY(m_adapter.progress().isEmpty());
     QVERIFY(modelLines(m_adapter.logs()).join(QLatin1Char('\n')).contains(QStringLiteral("启动任务已取消")));
+}
+
+void LauncherSmoke::testMaterialImagePreparationAndDrop()
+{
+    QTemporaryDir fixture;
+    QVERIFY(fixture.isValid());
+    const QString fileName = QStringLiteral("素材 测试.png");
+    const QString path = fixture.filePath(fileName);
+    QImage image(640, 320, QImage::Format_ARGB32);
+    image.fill(QColor(10, 80, 150, 190));
+    QVERIFY(image.save(path, "PNG"));
+    QFile source(path);
+    QVERIFY(source.open(QIODevice::ReadOnly));
+    const QString dataUrl = QStringLiteral("data:image/png;base64,")
+        + QString::fromLatin1(source.readAll().toBase64());
+    source.close();
+
+    auto* media = m_adapter.mediaBridge();
+    QVERIFY(media != nullptr);
+    const QUrl url = QUrl::fromLocalFile(path);
+    const QVariantMap imageResult = media->prepareMaterialImage(url);
+    QVERIFY2(!imageResult.contains(QStringLiteral("error")),
+             qPrintable(imageResult.value(QStringLiteral("error")).toString()));
+    QCOMPARE(imageResult.value(QStringLiteral("name")).toString(), fileName);
+    QCOMPARE(imageResult.value(QStringLiteral("dataUrl")).toString(), dataUrl);
+    QVERIFY(media->prepareMaterialImage(QUrl(QStringLiteral("https://example.invalid/test.png")))
+                .contains(QStringLiteral("error")));
+    QFile invalid(fixture.filePath(QStringLiteral("not-an-image.png")));
+    QVERIFY(invalid.open(QIODevice::WriteOnly));
+    QCOMPARE(invalid.write("plain text"), qint64(10));
+    invalid.close();
+    QVERIFY(media->prepareMaterialImage(QUrl::fromLocalFile(invalid.fileName()))
+                .contains(QStringLiteral("error")));
+
+    QVERIFY(QMetaObject::invokeMethod(m_root, "navigateTo", Qt::DirectConnection,
+                                     Q_ARG(QVariant, QStringLiteral("materials"))));
+    auto* window = qobject_cast<QQuickWindow*>(m_root);
+    QVERIFY(window != nullptr);
+    auto* page = qobject_cast<QQuickItem*>(findControl(m_root, QStringLiteral("materialsPage")));
+    QVERIFY(page != nullptr);
+    QTRY_VERIFY(page->isVisible() && page->width() > 0 && page->height() > 0);
+    QTRY_VERIFY(page->property("ready").toBool());
+    const QPointF position = page->mapToScene(QPointF(page->width() / 2, page->height() / 2));
+    QMimeData mimeData;
+    mimeData.setUrls({url});
+    QDragEnterEvent enter(position, Qt::CopyAction, &mimeData, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(window, &enter);
+    QVERIFY(enter.isAccepted());
+    QDropEvent drop(position, Qt::CopyAction, &mimeData, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(window, &drop);
+    QVERIFY(drop.isAccepted());
+    QObject* editor = findControl(m_root, QStringLiteral("materialEditorDialog"));
+    QVERIFY(editor != nullptr);
+    QTRY_VERIFY(editor->property("visible").toBool());
+    QTRY_COMPARE(page->property("activeMaterialDraftCover").toString(), dataUrl);
+    QObject* preview = findControl(m_root, QStringLiteral("materialImagePreview"));
+    QVERIFY(preview != nullptr);
+    QTRY_VERIFY(preview->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(editor, "close", Qt::DirectConnection));
+    QVERIFY(QMetaObject::invokeMethod(m_root, "navigateTo", Qt::DirectConnection,
+                                     Q_ARG(QVariant, QStringLiteral("home"))));
 }
 
 void LauncherSmoke::testShutdownFromFailedState()

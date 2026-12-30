@@ -1,6 +1,7 @@
 #include "LauncherMediaBridge.hpp"
 
 #include <QBuffer>
+#include <QByteArrayView>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -25,6 +26,39 @@ bool hasUnsupportedReparsePoint(const QString& path)
         candidate = parent;
     }
     return false;
+}
+
+QString localImagePath(const QUrl& selectedFile)
+{
+    if (!selectedFile.isValid() || !selectedFile.isLocalFile() || !selectedFile.host().isEmpty()
+        || selectedFile.hasQuery() || selectedFile.hasFragment()) {
+        return {};
+    }
+    const QString path = QDir::fromNativeSeparators(selectedFile.toLocalFile());
+    const QFileInfo info(path);
+    if (!info.isAbsolute() || path.startsWith(QStringLiteral("//"))
+        || !info.isFile() || hasUnsupportedReparsePoint(path)) {
+        return {};
+    }
+    return path;
+}
+
+QVariantMap imageError(const QString& message)
+{
+    return {{QStringLiteral("error"), message}};
+}
+
+QByteArray materialImageFormat(QByteArrayView bytes)
+{
+    // Match the image signatures accepted by the original material service.
+    if (bytes.startsWith("\x89PNG\r\n\x1a\n")) return "png";
+    if (bytes.startsWith("\xff\xd8\xff")) return "jpeg";
+    if (bytes.startsWith("RIFF") && bytes.sliced(8, 4) == "WEBP") return "webp";
+    if (bytes.startsWith("GIF")) return "gif";
+    if (bytes.startsWith("BM")) return "bmp";
+    if (bytes.sliced(4, 4) == "ftyp" && (bytes.sliced(8, 4) == "avif" || bytes.sliced(8, 4) == "avis"))
+        return "avif";
+    return {};
 }
 
 QStringList safePathParts(const QString& encodedPath, bool* ok)
@@ -150,17 +184,8 @@ bool LauncherMediaBridge::isSupportedUrl(const QString& virtualUrl) const
 
 QVariantMap LauncherMediaBridge::prepareCover(const QUrl& selectedFile) const
 {
-    const auto failure = [](const QString& message) {
-        return QVariantMap{{QStringLiteral("error"), message}};
-    };
-    const QString path = QDir::fromNativeSeparators(selectedFile.toLocalFile());
-    const QFileInfo info(path);
-    if (!selectedFile.isLocalFile() || !selectedFile.host().isEmpty()
-        || selectedFile.hasQuery() || selectedFile.hasFragment()
-        || !info.isAbsolute() || path.startsWith(QStringLiteral("//"))
-        || !info.isFile() || hasUnsupportedReparsePoint(path)) {
-        return failure(QStringLiteral("请选择本地图片文件。"));
-    }
+    const QString path = localImagePath(selectedFile);
+    if (path.isEmpty()) return imageError(QStringLiteral("请选择本地图片文件。"));
 
     constexpr qint64 maxInputBytes = 20 * 1024 * 1024;
     constexpr qsizetype maxPngBytes = 2 * 1024 * 1024;
@@ -169,13 +194,13 @@ QVariantMap LauncherMediaBridge::prepareCover(const QUrl& selectedFile) const
 
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
-        return failure(QStringLiteral("无法打开封面图片。"));
+        return imageError(QStringLiteral("无法打开封面图片。"));
     if (file.size() <= 0 || file.size() > maxInputBytes)
-        return failure(QStringLiteral("请选择不超过 20 MiB 的非空图片。"));
+        return imageError(QStringLiteral("请选择不超过 20 MiB 的非空图片。"));
 
     const QByteArray source = file.read(maxInputBytes + 1);
     if (source.isEmpty() || source.size() > maxInputBytes || file.error() != QFileDevice::NoError)
-        return failure(QStringLiteral("无法读取封面图片。"));
+        return imageError(QStringLiteral("无法读取封面图片。"));
 
     QBuffer input;
     input.setData(source);
@@ -186,14 +211,14 @@ QVariantMap LauncherMediaBridge::prepareCover(const QUrl& selectedFile) const
     const QSize dimensions = reader.size();
     if (!allowedFormats.contains(reader.format()) || dimensions.isEmpty()
         || qint64(dimensions.width()) * dimensions.height() > maxPixels) {
-        return failure(QStringLiteral("图片格式或尺寸不受支持，请选择较小的 PNG、JPEG、WebP、GIF、BMP 或 AVIF 图片。"));
+        return imageError(QStringLiteral("图片格式或尺寸不受支持，请选择较小的 PNG、JPEG、WebP、GIF、BMP 或 AVIF 图片。"));
     }
 
     reader.setAutoTransform(true);
     if (dimensions.width() > maxEdge || dimensions.height() > maxEdge)
         reader.setScaledSize(dimensions.scaled(maxEdge, maxEdge, Qt::KeepAspectRatio).expandedTo(QSize(1, 1)));
     QImage image = reader.read();
-    if (image.isNull()) return failure(QStringLiteral("图片无法解码，请更换图片。"));
+    if (image.isNull()) return imageError(QStringLiteral("图片无法解码，请更换图片。"));
     if (image.width() > maxEdge || image.height() > maxEdge)
         image = image.scaled(maxEdge, maxEdge, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     image = image.convertToFormat(QImage::Format_RGBA8888);
@@ -201,8 +226,33 @@ QVariantMap LauncherMediaBridge::prepareCover(const QUrl& selectedFile) const
     QBuffer png;
     png.open(QIODevice::WriteOnly);
     if (!image.save(&png, "PNG") || png.data().size() > maxPngBytes)
-        return failure(QStringLiteral("无法将封面编码为不超过 2 MiB 的 PNG。"));
+        return imageError(QStringLiteral("无法将封面编码为不超过 2 MiB 的 PNG。"));
 
     return {{QStringLiteral("data"), QString::fromLatin1(png.data().toBase64())},
-            {QStringLiteral("name"), info.fileName()}};
+            {QStringLiteral("name"), QFileInfo(path).fileName()}};
+}
+
+QVariantMap LauncherMediaBridge::prepareMaterialImage(const QUrl& selectedFile) const
+{
+    const QString path = localImagePath(selectedFile);
+    if (path.isEmpty()) return imageError(QStringLiteral("请选择本地图片文件。"));
+
+    constexpr qint64 maxImageBytes = 64 * 1024 * 1024;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return imageError(QStringLiteral("无法打开图片。"));
+    const qint64 size = file.size();
+    if (size > maxImageBytes) return imageError(QStringLiteral("单张图片不能超过 64 MiB。"));
+    const QByteArray header = file.peek(12);
+    const QByteArray format = header.size() == 12 ? materialImageFormat(header) : QByteArray{};
+    if (format.isEmpty()) {
+        return imageError(QStringLiteral("图片为空、损坏或格式不支持，请选择 PNG、JPEG、WebP、GIF、BMP 或 AVIF。"));
+    }
+    const QByteArray bytes = file.read(maxImageBytes + 1);
+    if (bytes.size() != size || !bytes.startsWith(header) || file.error() != QFileDevice::NoError)
+        return imageError(QStringLiteral("读取图片失败，请重新选择。"));
+
+    QByteArray dataUrl = bytes.toBase64();
+    dataUrl.prepend("data:image/" + format + ";base64,");
+    return {{QStringLiteral("dataUrl"), QString::fromLatin1(dataUrl)},
+            {QStringLiteral("name"), QFileInfo(path).fileName()}};
 }

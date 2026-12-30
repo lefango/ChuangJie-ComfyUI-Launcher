@@ -85,7 +85,7 @@ Release executable 路径为 `.runtime/qt-host/release/build/bin/ChuangJie.Launc
 
 Native ABI v1 由同一 CMake 构建生成 `ChuangJie.Launcher.Native.dll`，与 Qt 可执行文件输出到同一个 `bin` 目录。Qt 后端通过 `cj_launcher_abi_version`、`cj_launcher_invoke` 和 `cj_launcher_free` 读取 ABI 版本并调用配置读写与 launch session 的 start、status、stop、release 接口。启动参数以 `-u main.py --disable-auto-launch` 开头，再附加监听地址、端口和配置的启动选项。服务 readiness 成功后，画布加载该 session 返回的 ComfyUI 地址。状态、进度和增量日志由 session status 响应更新，界面展示在启动台和运行日志页。关闭宿主会停止并释放 session。
 
-文件拖放入口把本地 URL 列表交给 `submitFiles`，adapter 再限制命令、环境、文件类型和数量后传递本地路径。普通 `{command,payload}` JSON 消息不接受额外脚本字段，也不能代替文件对象通道。
+模型和 Tela 的文件拖放入口把本地 URL 列表交给 `submitFiles`，adapter 再限制命令、环境、文件类型和数量后传递本地路径。素材图片和分类封面由 Qt 读取本地文件，校验格式和旧版的 64 MiB 上限，保留原始字节并转换为 `materials.request` 所需的 Data URL。素材页逐张打开拖入的图片，保存失败时保留待同步的修改。普通 `{command,payload}` JSON 消息不接受额外脚本字段，也不能代替文件对象通道。
 
 ## 迁移验收范围
 
@@ -93,7 +93,7 @@ Native ABI v1 由同一 CMake 构建生成 `ChuangJie.Launcher.Native.dll`，与
 
 Qt 6.12.1、MSVC x64 与 Ninja 的 Release 构建、模块级 qmllint 和 CTest 在隔离目录中通过。截图采集覆盖三个主题、20 条路由、1280×800 和 1040×680 两种逻辑尺寸，以及 200% DPI 和 Qt 150% 缩放。WPF 对照仍可见侧栏图标、部分字号与间距、设置表单和业务数据状态的差异。
 
-真实会话验收使用隔离 Python fixture 验证启停、末尾日志、取消、异常后重试和退出，以及 WebView2 同源 HTTP POST 与 WebSocket。正式宿主已验证运行时改主题、保存失败恢复、重启读取主题、日期日志和系统日志保存。环境管理使用两个隔离目录验证了环境切换、路径编辑、重启恢复、移除配置，以及系统目录对话框的取消和导入。ComfyUI 自身的依赖安装、GPU 和实际工作流需要在集成后使用独立 ComfyUI 环境验收。
+真实会话验收使用隔离 Python fixture 验证启停、末尾日志、取消、异常后重试和退出，以及 WebView2 同源 HTTP POST 与 WebSocket。正式宿主已验证运行时改主题、保存失败恢复、重启读取主题、日期日志和系统日志保存。环境管理使用两个隔离目录验证了环境切换、路径编辑、重启恢复、移除配置，以及系统目录对话框的取消和导入。无限画布已验证初次绘制、拖动、缩放和重置。ComfyUI 自身的依赖安装、GPU 和实际工作流需要在集成后使用独立 ComfyUI 环境验收。
 
 ## Qt 参考
 
