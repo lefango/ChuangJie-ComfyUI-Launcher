@@ -294,13 +294,11 @@ Item {
         if (!libraryOpen) adapter.sendCommand("tela.assets")
         libraryOpen = !libraryOpen
     }
-    function zoomBy(factor) {
+    function zoomAt(factor, anchorX, anchorY) {
         const nextZoom = Math.max(0.2, Math.min(4, cameraZoom * factor))
-        const centerX = infiniteViewport.width / 2
-        const centerY = infiniteViewport.height / 2
         const ratio = nextZoom / cameraZoom
-        cameraX = centerX - (centerX - cameraX) * ratio
-        cameraY = centerY - (centerY - cameraY) * ratio
+        cameraX = anchorX - (anchorX - cameraX) * ratio
+        cameraY = anchorY - (anchorY - cameraY) * ratio
         cameraZoom = nextZoom
     }
     function resetView() {
@@ -1383,71 +1381,48 @@ Item {
                 visible: page.tab === "infinite"
                 clip: true
                 focus: true
-                antialiasing: true
+                Accessible.role: Accessible.Pane
+                Accessible.name: "无限画布，可拖动或滚轮缩放"
 
                 Rectangle {
                     anchors.fill: parent
                     color: page.theme.background
-                    border.color: page.theme.border
-                    border.width: 1
                 }
 
-                Item {
+                Canvas {
+                    id: gridCanvas
                     anchors.fill: parent
-                    clip: true
+                    readonly property color accent: page.theme.accent
 
-                    // Dot grid moves and scales with the camera.
-                    Canvas {
-                        id: gridCanvas
-                        anchors.fill: parent
-                        onPaint: {
-                            const ctx = getContext("2d")
-                            ctx.reset()
-                            ctx.fillStyle = page.theme.background
-                            ctx.fillRect(0, 0, width, height)
-                            const spacing = 48 * page.cameraZoom
-                            const offsetX = ((page.cameraX % spacing) + spacing) % spacing
-                            const offsetY = ((page.cameraY % spacing) + spacing) % spacing
-                            ctx.fillStyle = page.theme.borderStrong
-                            for (let x = offsetX; x < width; x += spacing) {
-                                for (let y = offsetY; y < height; y += spacing) {
-                                    ctx.beginPath()
-                                    ctx.arc(x, y, Math.max(1, 1.35 * page.cameraZoom), 0, Math.PI * 2)
-                                    ctx.fill()
-                                }
-                            }
-                        }
-                        Connections {
-                            target: page
-                            function onCameraXChanged() { gridCanvas.requestPaint() }
-                            function onCameraYChanged() { gridCanvas.requestPaint() }
-                            function onCameraZoomChanged() { gridCanvas.requestPaint() }
-                        }
+                    function drawGrid(context, spacing, lineWidth, opacity) {
+                        const offsetX = ((page.cameraX % spacing) + spacing) % spacing
+                        const offsetY = ((page.cameraY % spacing) + spacing) % spacing
+                        context.fillStyle = Qt.rgba(accent.r, accent.g, accent.b, opacity)
+                        for (let x = offsetX; x < width; x += spacing)
+                            context.fillRect(x, 0, lineWidth, height)
+                        for (let y = offsetY; y < height; y += spacing)
+                            context.fillRect(0, y, width, lineWidth)
                     }
 
-                    Item {
-                        x: page.cameraX
-                        y: page.cameraY
-                        width: 1
-                        height: 1
-
-                        Rectangle {
-                            x: -80 * page.cameraZoom
-                            y: -50 * page.cameraZoom
-                            width: 160 * page.cameraZoom
-                            height: 100 * page.cameraZoom
-                            radius: 12 * page.cameraZoom
-                            color: page.theme.surface
-                            border.color: page.theme.accent
-                            border.width: Math.max(1, 1.5 * page.cameraZoom)
-                            Text {
-                                anchors.centerIn: parent
-                                text: "创界无限画布"
-                                color: page.theme.text
-                                font.pixelSize: Math.max(10, 15 * page.cameraZoom)
-                                font.weight: Font.DemiBold
-                            }
-                        }
+                    onPaint: {
+                        const context = getContext("2d")
+                        context.reset()
+                        context.clearRect(0, 0, width, height)
+                        const spacing = 30 * page.cameraZoom
+                        drawGrid(context, spacing, 0.7, 0.13)
+                        drawGrid(context, spacing * 4, 0.8, 0.22)
+                    }
+                    onAvailableChanged: if (available && visible) requestPaint()
+                    onVisibleChanged: if (visible) requestPaint()
+                    onWidthChanged: if (visible) requestPaint()
+                    onHeightChanged: if (visible) requestPaint()
+                    onAccentChanged: if (visible) requestPaint()
+                    Connections {
+                        target: page
+                        enabled: gridCanvas.visible
+                        function onCameraXChanged() { gridCanvas.requestPaint() }
+                        function onCameraYChanged() { gridCanvas.requestPaint() }
+                        function onCameraZoomChanged() { gridCanvas.requestPaint() }
                     }
                 }
 
@@ -1456,8 +1431,6 @@ Item {
                     acceptedButtons: Qt.LeftButton
                     hoverEnabled: true
                     cursorShape: page.dragging ? Qt.ClosedHandCursor : Qt.OpenHandCursor
-                    property real lastX: 0
-                    property real lastY: 0
                     onPressed: function(mouse) {
                         page.dragging = true
                         page.dragStartX = mouse.x
@@ -1473,20 +1446,17 @@ Item {
                     onReleased: page.dragging = false
                     onCanceled: page.dragging = false
                     onWheel: function(wheel) {
-                        const delta = Math.max(-180, Math.min(180, wheel.angleDelta.y))
-                        const previous = page.cameraZoom
-                        const next = Math.max(0.2, Math.min(4, previous * Math.exp(delta * 0.0015)))
-                        const ratio = next / previous
-                        page.cameraX = wheel.x - (wheel.x - page.cameraX) * ratio
-                        page.cameraY = wheel.y - (wheel.y - page.cameraY) * ratio
-                        page.cameraZoom = next
+                        const motion = wheel.pixelDelta.y || wheel.angleDelta.y
+                        const delta = Math.max(-180, Math.min(180, motion))
+                        page.zoomAt(Math.exp(delta * 0.0015), wheel.x, wheel.y)
                     }
                 }
 
                 Rectangle {
-                    anchors.left: parent.left
-                    anchors.top: parent.top
-                    anchors.margins: 14
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.rightMargin: 22
+                    anchors.bottomMargin: 20
                     width: controls.implicitWidth + 18
                     height: 38
                     radius: 9
@@ -1503,7 +1473,8 @@ Item {
                             compact: true
                             tone: "ghost"
                             text: "−"
-                            onClicked: page.zoomBy(0.8)
+                            Accessible.name: "缩小"
+                            onClicked: page.zoomAt(0.8, infiniteViewport.width / 2, infiniteViewport.height / 2)
                         }
                         Text {
                             Layout.preferredWidth: 52
@@ -1518,7 +1489,8 @@ Item {
                             compact: true
                             tone: "ghost"
                             text: "+"
-                            onClicked: page.zoomBy(1.25)
+                            Accessible.name: "放大"
+                            onClicked: page.zoomAt(1.25, infiniteViewport.width / 2, infiniteViewport.height / 2)
                         }
                         CjButton {
                             theme: page.theme
@@ -1529,13 +1501,24 @@ Item {
                     }
                 }
 
-                Text {
+                Rectangle {
                     anchors.left: parent.left
-                    anchors.bottom: parent.bottom
-                    anchors.margins: 14
-                    text: "左键拖动 · 滚轮缩放"
-                    color: page.theme.textFaint
-                    font.pixelSize: 11
+                    anchors.top: parent.top
+                    anchors.leftMargin: 20
+                    anchors.topMargin: 16
+                    width: gestureHint.implicitWidth + 18
+                    height: gestureHint.implicitHeight + 12
+                    radius: 7
+                    color: page.theme.surface
+                    border.color: page.theme.border
+
+                    Text {
+                        id: gestureHint
+                        anchors.centerIn: parent
+                        text: "左键拖动 · 滚轮缩放"
+                        color: page.theme.textMuted
+                        font.pixelSize: 11
+                    }
                 }
             }
         }
