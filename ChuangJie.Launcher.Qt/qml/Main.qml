@@ -438,6 +438,7 @@ ApplicationWindow {
                         DashboardPage {
                             adapter: launcherWindow.adapter
                             theme: appTheme
+                              launcherState: appState
                             active: launcherWindow.currentRoute === "home"
                             currentRoute: launcherWindow.currentRoute
                             onNavigate: function(route) {

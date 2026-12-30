@@ -9,6 +9,7 @@ Flickable {
 
     required property LauncherAdapter adapter
     required property Theme theme
+    required property LauncherState launcherState
     property bool active: true
     property string currentRoute: "home"
     signal navigate(string route)
@@ -22,13 +23,13 @@ Flickable {
     readonly property var snapshot: adapter.snapshot
     readonly property var environment: snapshot.environment && typeof snapshot.environment === "object"
                                         ? snapshot.environment : null
-    readonly property var profiles: Array.isArray(snapshot.profiles) ? snapshot.profiles : []
+    readonly property var profiles: launcherState.profiles
     readonly property var settings: snapshot.settings && typeof snapshot.settings === "object"
                                     ? snapshot.settings : ({})
     readonly property var launch: snapshot.launch && typeof snapshot.launch === "object"
                                   ? snapshot.launch : ({})
-    readonly property var plugins: Array.isArray(snapshot.plugins) ? snapshot.plugins : []
-    readonly property var versions: Array.isArray(snapshot.versions) ? snapshot.versions : []
+    readonly property var plugins: launcherState.plugins
+    readonly property var versions: launcherState.versions
     readonly property var componentPages: snapshot.componentPages && typeof snapshot.componentPages === "object"
                                            ? snapshot.componentPages : ({})
     readonly property bool hasProgress: Object.keys(adapter.progress).length > 0

@@ -29,13 +29,13 @@ Rectangle {
                 id: tab
                 required property var modelData
                 readonly property string itemId: String(modelData.id || modelData.key || "")
-                readonly property string itemLabel: String(modelData.label || modelData.name || "")
                 readonly property bool active: root.current === itemId
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 padding: 0
                 hoverEnabled: true
                 focusPolicy: Qt.StrongFocus
+                text: String(modelData.label || modelData.name || "")
                 onClicked: root.selected(itemId)
                 background: Rectangle {
                     radius: 7
@@ -46,7 +46,7 @@ Rectangle {
                     border.width: tab.active ? 1 : 0
                 }
                 contentItem: Text {
-                    text: tab.itemLabel
+                    text: tab.text
                     textFormat: Text.PlainText
                     color: tab.active ? (root.theme ? root.theme.text : "#ffffff")
                                       : (root.theme ? root.theme.textMuted : "#aaaaaa")

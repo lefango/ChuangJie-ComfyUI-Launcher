@@ -13,6 +13,7 @@ ComboBox {
     font.family: "Segoe UI"
     font.pixelSize: compact ? 11 : 12
     hoverEnabled: true
+    Accessible.name: displayText
 
     contentItem: Text {
         text: box.displayText
@@ -54,11 +55,12 @@ ComboBox {
         height: 34
         highlighted: box.highlightedIndex === index
         hoverEnabled: true
+        text: String(modelData ?? "")
         background: Rectangle {
             color: option.highlighted ? (box.theme ? box.theme.hover : "#333333") : "transparent"
         }
         contentItem: Text {
-            text: String(option.modelData ?? "")
+            text: option.text
             textFormat: Text.PlainText
             color: box.theme ? box.theme.text : "#ffffff"
             font: box.font

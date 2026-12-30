@@ -402,9 +402,7 @@ Item {
                     theme: page.theme
                     adapter: page.adapter
                     launcherState: page.launcherState
-                    value: Array.isArray(page.launcherState.launch.extraArguments)
-                           ? page.launcherState.launch.extraArguments.join("\n")
-                           : String(page.launcherState.launch.extraArguments || "")
+                    value: page.launcherState.launch.extraArguments
                     placeholder: "--xformers\n--preview-method\nlatent2rgb"
                     label: "额外启动参数"
                     settingName: "extraArguments"

@@ -25,7 +25,8 @@
 #    define NOMINMAX
 #endif
 #include <windows.h>
-#include <shlobj.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 
 struct NativeLauncherBackend::NativeLibrary
 {
@@ -189,18 +190,31 @@ QJsonObject detectEnvironmentProfile(const QString& selectedPath)
     };
 }
 
-QString chooseEnvironmentFolder()
+QString chooseEnvironmentFolder(QString& error)
 {
-    BROWSEINFOW browse{};
-    browse.lpszTitle = L"选择 ComfyUI 整合包根目录或 ComfyUI 目录";
-    browse.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-    PIDLIST_ABSOLUTE item = SHBrowseForFolderW(&browse);
-    if (item == nullptr)
+    Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
+    FILEOPENDIALOGOPTIONS options{};
+    if (FAILED(CoCreateInstance(__uuidof(FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(dialog.GetAddressOf())))
+        || FAILED(dialog->GetOptions(&options))
+        || FAILED(dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM))
+        || FAILED(dialog->SetTitle(L"选择 ComfyUI 整合包根目录或 ComfyUI 目录"))) {
+        error = QStringLiteral("无法打开环境目录选择窗口。");
         return {};
-    wchar_t path[MAX_PATH]{};
-    const bool ok = SHGetPathFromIDListW(item, path);
-    CoTaskMemFree(item);
-    return ok ? QString::fromWCharArray(path) : QString{};
+    }
+    const HRESULT result = dialog->Show(GetActiveWindow());
+    if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED))
+        return {};
+    Microsoft::WRL::ComPtr<IShellItem> item;
+    PWSTR path = nullptr;
+    if (FAILED(result) || FAILED(dialog->GetResult(item.GetAddressOf()))
+        || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        error = QStringLiteral("无法读取所选环境目录。");
+        return {};
+    }
+    const QString folder = QString::fromWCharArray(path);
+    CoTaskMemFree(path);
+    return folder;
 }
 
 void appendFlag(QStringList& arguments, bool enabled, const QString& flag)
@@ -770,11 +784,14 @@ void NativeLauncherBackend::execute(const QString& command, const QVariantMap& p
             return;
         }
         if (command == QStringLiteral("environment.add")) {
-            const QString folder = chooseEnvironmentFolder();
-            if (folder.isEmpty())
-                return;
-            QString targetId;
             QString error;
+            const QString folder = chooseEnvironmentFolder(error);
+            if (folder.isEmpty()) {
+                if (!error.isEmpty())
+                    rejectEnvironment(error, QStringLiteral("folder_dialog_failed"), payload);
+                return;
+            }
+            QString targetId;
             QJsonObject detected = detectEnvironmentProfile(folder);
             if (detected.isEmpty()) {
                 rejectEnvironment(QStringLiteral("未找到 ComfyUI/main.py，请选择整合包根目录或 ComfyUI 目录。"),
@@ -1065,19 +1082,8 @@ void NativeLauncherBackend::execute(const QString& command, const QVariantMap& p
         return;
     }
     if (command == QStringLiteral("mirrors.test")) {
-        QVariantList samples;
-        for (const QVariant& value : payload.value(QStringLiteral("ids")).toList()) {
-            samples.append(QVariantMap{
-                {QStringLiteral("id"), value.toString()},
-                {QStringLiteral("values"), QVariantList{QVariantMap{
-                    {QStringLiteral("key"), QStringLiteral("official")},
-                    {QStringLiteral("ms"), QVariant{}},
-                }}},
-            });
-        }
-        emit eventReceived({{QStringLiteral("type"), QStringLiteral("mirrorResults")},
-                            {QStringLiteral("samples"), samples}});
-        emit eventReceived({{QStringLiteral("type"), QStringLiteral("mirrorDone")}});
+        emit eventReceived({{QStringLiteral("type"), QStringLiteral("mirrorRejected")},
+                            {QStringLiteral("message"), QStringLiteral("镜像测速服务尚未接入。")}});
         rejectUnsupported(command, payload);
         return;
     }

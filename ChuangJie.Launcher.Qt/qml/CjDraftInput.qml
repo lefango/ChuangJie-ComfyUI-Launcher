@@ -30,7 +30,8 @@ FocusScope {
     implicitHeight: multiline ? 104 : (compact ? 32 : 38)
 
     function normalizedValue(raw) {
-        if (Array.isArray(raw)) return raw.join("\n")
+        if (raw && typeof raw === "object" && typeof raw.length === "number")
+            return launcherState.asList(raw).join("\n")
         return raw === undefined || raw === null ? "" : String(raw)
     }
 

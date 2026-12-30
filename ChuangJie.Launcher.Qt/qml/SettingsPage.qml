@@ -51,8 +51,7 @@ Item {
     readonly property var activeMirrorState: mirrors[activeMirror]
                                             && typeof mirrors[activeMirror] === "object"
                                             ? mirrors[activeMirror] : ({})
-    readonly property var activeSources: Array.isArray(activeMirrorState.sources)
-                                         ? activeMirrorState.sources : []
+    readonly property var activeSources: launcherState.asList(activeMirrorState.sources)
     readonly property string savedChoice: String(activeMirrorState.choice || "auto")
     readonly property string customChoice: savedChoice.indexOf("https://") === 0 ? savedChoice : ""
     readonly property string selectedChoice: customChoice.length > 0 ? "custom" : savedChoice
@@ -207,12 +206,12 @@ Item {
                 return
             }
             if (type !== "mirrorResults") return
-            const incoming = Array.isArray(event.samples) ? event.samples : []
+            const incoming = page.launcherState.asList(event.samples)
             const next = Object.assign({}, page.samples)
             for (let index = 0; index < incoming.length; ++index) {
                 const entry = incoming[index]
                 if (entry && typeof entry === "object" && entry.id !== undefined)
-                    next[String(entry.id)] = Array.isArray(entry.values) ? entry.values : []
+                    next[String(entry.id)] = page.launcherState.asList(entry.values)
             }
             page.samples = next
             page.mirrorMessage = "测速完成"

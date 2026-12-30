@@ -43,19 +43,19 @@ QtObject {
                                   ? snapshot.launch : ({})
     readonly property var environment: snapshot.environment && typeof snapshot.environment === "object"
                                         ? snapshot.environment : null
-    readonly property var profiles: Array.isArray(snapshot.profiles) ? snapshot.profiles : []
+    readonly property var profiles: asList(snapshot.profiles)
     readonly property var mirrors: snapshot.mirrors && typeof snapshot.mirrors === "object"
                                    ? snapshot.mirrors : ({})
     readonly property var componentPages: snapshot.componentPages && typeof snapshot.componentPages === "object"
                                            ? snapshot.componentPages : ({})
     readonly property var tela: snapshot.tela && typeof snapshot.tela === "object"
                                  ? snapshot.tela : ({})
-    readonly property var versions: Array.isArray(snapshot.versions) ? snapshot.versions : []
-    readonly property var plugins: Array.isArray(snapshot.plugins) ? snapshot.plugins : []
-    readonly property var packages: Array.isArray(snapshot.packages) ? snapshot.packages : []
-    readonly property var diagnostics: Array.isArray(snapshot.diagnostics) ? snapshot.diagnostics : []
-    readonly property var extensions: Array.isArray(snapshot.extensions) ? snapshot.extensions : []
-    readonly property var logs: Array.isArray(snapshot.logs) ? snapshot.logs : []
+    readonly property var versions: asList(snapshot.versions)
+    readonly property var plugins: asList(snapshot.plugins)
+    readonly property var packages: asList(snapshot.packages)
+    readonly property var diagnostics: asList(snapshot.diagnostics)
+    readonly property var extensions: asList(snapshot.extensions)
+    readonly property var logs: asList(snapshot.logs)
     readonly property var launcherUpdate: snapshot.launcherUpdate && typeof snapshot.launcherUpdate === "object"
                                           ? snapshot.launcherUpdate : ({ "message": "尚未检查", "busy": false })
     readonly property var attention: snapshot.attention && typeof snapshot.attention === "object"
@@ -73,6 +73,12 @@ QtObject {
 
     signal navigate(string route)
     signal themeChangeRequested(string name)
+
+    function asList(value) {
+        // C++ lists can be exposed to QML as indexed sequences.
+        return value && typeof value === "object" && typeof value.length === "number"
+                ? Array.from(value) : []
+    }
 
     function send(command, payload) {
         return adapter.sendCommand(String(command), payload || ({}))

@@ -24,7 +24,7 @@ Item {
         if (logView.count === 0) return
         const lines = []
         for (let index = 0; index < logView.count; ++index)
-            lines.push(String(adapter.logs.data(adapter.logs.index(index, 0), 256) || ""))
+            lines.push(String(adapter.logs.data(adapter.logs.index(index, 0), Qt.DisplayRole) || ""))
         clipboardText.text = lines.join("\n")
         clipboardText.selectAll()
         clipboardText.copy()

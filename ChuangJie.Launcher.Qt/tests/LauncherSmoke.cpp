@@ -82,6 +82,13 @@ void LauncherSmoke::testCommandAndEventBoundaries()
     QCOMPARE(m_root->objectName(), QStringLiteral("launcherWindow"));
     QCOMPARE(m_adapter.backendLabel(), QStringLiteral("模拟后端"));
     QCOMPARE(m_adapter.currentProfileId(), QStringLiteral("mock-profile"));
+    QObject* dashboard = findControl(m_root, QStringLiteral("dashboardPage"));
+    QVERIFY(dashboard);
+    const QVariant profileList = dashboard->property("profiles");
+    const QVariantList visibleProfiles = profileList.metaType() == QMetaType::fromType<QJSValue>()
+        ? profileList.value<QJSValue>().toVariant().toList() : profileList.toList();
+    QCOMPARE(visibleProfiles, m_adapter.snapshot().value(QStringLiteral("profiles")).toList());
+    QVERIFY(!visibleProfiles.isEmpty());
 
     QCOMPARE(m_adapter.snapshot().value(QStringLiteral("appVersion")).toString(),
              QStringLiteral("0.9.2"));
