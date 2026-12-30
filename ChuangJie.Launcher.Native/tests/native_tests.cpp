@@ -262,7 +262,7 @@ void testProcessRunShortCommands(const QTemporaryDir& temporary)
         {QStringLiteral("operationId"), QStringLiteral("native-short-timeout")},
         {QStringLiteral("executable"), processFixturePath},
         {QStringLiteral("arguments"), QJsonArray{QStringLiteral("hold"), timeoutPidPath}},
-        {QStringLiteral("timeoutMs"), 500},
+        {QStringLiteral("timeoutMs"), 2000},
     });
     require(timedOut.value(QStringLiteral("ok")).toBool(), "timed process invocation failed");
     require(timedOut.value(QStringLiteral("timedOut")).toBool(), "process timeout was not reported");
