@@ -321,332 +321,344 @@ DownloadResult DownloadService::download(
         return !isCancelled(cancelled) && !delayTimer.isActive();
     };
 
-    for (int sourceIndex = 0; sourceIndex < candidates.size(); ++sourceIndex) {
-        const QUrl source = candidates.at(sourceIndex);
-        if (sourceIndex != previousSourceIndex) {
-            if (!resetPart(part))
-                return fail(ErrorKind::Io);
-            validator.clear();
-            knownTotal.reset();
-            partialResponseUrl.clear();
-            previousSourceIndex = sourceIndex;
-        }
-
-        bool retrySameSource = false;
-        for (int sourceAttempt = 0; sourceAttempt < policy.attemptsPerSource; ++sourceAttempt) {
-            if (isCancelled(cancelled))
-                return fail(ErrorKind::Cancelled);
-            if (totalAttempts >= policy.maxTotalAttempts)
-                return fail(integrityFailure ? ErrorKind::Integrity : ErrorKind::RetryExhausted);
-            ++totalAttempts;
-            result.attempts = totalAttempts;
-            result.sourceIndex = sourceIndex;
-
-            qint64 offset = QFileInfo(part.fileName()).size();
-            if (offset > 0 && validator.isEmpty()) {
+    int round = 0;
+    while (true) {
+        bool roundTransient = false;
+        for (int sourceIndex = 0; sourceIndex < candidates.size(); ++sourceIndex) {
+            const QUrl source = candidates.at(sourceIndex);
+            if (sourceIndex != previousSourceIndex) {
                 if (!resetPart(part))
                     return fail(ErrorKind::Io);
-                offset = 0;
-            }
-            if (part.isOpen())
-                part.close();
-
-            QNetworkRequest request(source);
-            request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
-                QNetworkRequest::NoLessSafeRedirectPolicy);
-            request.setMaximumRedirectsAllowed(10);
-            request.setRawHeader("Accept-Encoding", "identity");
-            if (offset > 0) {
-                request.setRawHeader("Range", "bytes=" + QByteArray::number(offset) + "-");
-                request.setRawHeader("If-Range", validator.mid(validator.indexOf(':') + 1));
+                validator.clear();
+                knownTotal.reset();
+                partialResponseUrl.clear();
+                previousSourceIndex = sourceIndex;
             }
 
-            QNetworkReply* reply = manager.get(request);
-            reply->setReadBufferSize(kBufferSize);
-            QEventLoop loop;
-            QTimer idleTimer;
-            QTimer cancellationTimer;
-            idleTimer.setSingleShot(true);
-            cancellationTimer.setInterval(25);
-            bool timedOut = false;
-            bool wasCancelled = false;
-            bool ioFailure = false;
-            bool invalidResponse = false;
-            bool slowSpeedTriggered = false;
-            bool headersPrepared = false;
-            int status = 0;
-            qint64 received = offset;
-            std::optional<qint64> responseTotal;
-            QElapsedTimer speedWindow;
-            qint64 speedWindowBytes = 0;
+            bool retrySameSource = false;
+            for (int sourceAttempt = 0; sourceAttempt < policy.attemptsPerSource; ++sourceAttempt) {
+                if (isCancelled(cancelled))
+                    return fail(ErrorKind::Cancelled);
+                if (totalAttempts >= policy.maxTotalAttempts)
+                    return fail(integrityFailure ? ErrorKind::Integrity : ErrorKind::RetryExhausted);
+                ++totalAttempts;
+                result.attempts = totalAttempts;
+                result.sourceIndex = sourceIndex;
 
-            const auto resetIdleTimer = [&] {
-                idleTimer.start(timerMilliseconds(policy.idleTimeout));
-            };
-            const auto prepareHeaders = [&] {
-                if (headersPrepared)
-                    return;
-                const QVariant statusValue = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
-                if (!statusValue.isValid())
-                    return;
-                status = statusValue.toInt();
-                if (status >= 300 && status < 400)
-                    return;
-                headersPrepared = true;
+                qint64 offset = QFileInfo(part.fileName()).size();
+                if (offset > 0 && validator.isEmpty()) {
+                    if (!resetPart(part))
+                        return fail(ErrorKind::Io);
+                    offset = 0;
+                }
+                if (part.isOpen())
+                    part.close();
 
-                const QUrl responseUrl = reply->url().adjusted(QUrl::RemoveFragment);
-                if (status == 200) {
-                    if (offset > 0) {
-                        if (!resetPart(part)) {
-                            ioFailure = true;
-                            reply->abort();
-                            return;
+                QNetworkRequest request(source);
+                request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                    QNetworkRequest::NoLessSafeRedirectPolicy);
+                request.setMaximumRedirectsAllowed(10);
+                request.setRawHeader("Accept-Encoding", "identity");
+                if (offset > 0) {
+                    request.setRawHeader("Range", "bytes=" + QByteArray::number(offset) + "-");
+                    request.setRawHeader("If-Range", validator.mid(validator.indexOf(':') + 1));
+                }
+
+                QNetworkReply* reply = manager.get(request);
+                reply->setReadBufferSize(kBufferSize);
+                QEventLoop loop;
+                QTimer idleTimer;
+                QTimer cancellationTimer;
+                idleTimer.setSingleShot(true);
+                cancellationTimer.setInterval(25);
+                bool timedOut = false;
+                bool wasCancelled = false;
+                bool ioFailure = false;
+                bool invalidResponse = false;
+                bool slowSpeedTriggered = false;
+                bool headersPrepared = false;
+                int status = 0;
+                qint64 received = offset;
+                std::optional<qint64> responseTotal;
+                QElapsedTimer speedWindow;
+                qint64 speedWindowBytes = 0;
+
+                const auto resetIdleTimer = [&] {
+                    idleTimer.start(timerMilliseconds(policy.idleTimeout));
+                };
+                const auto prepareHeaders = [&] {
+                    if (headersPrepared)
+                        return;
+                    const QVariant statusValue = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
+                    if (!statusValue.isValid())
+                        return;
+                    status = statusValue.toInt();
+                    if (status >= 300 && status < 400)
+                        return;
+                    headersPrepared = true;
+
+                    const QUrl responseUrl = reply->url().adjusted(QUrl::RemoveFragment);
+                    if (status == 200) {
+                        if (offset > 0) {
+                            if (!resetPart(part)) {
+                                ioFailure = true;
+                                reply->abort();
+                                return;
+                            }
+                            received = 0;
+                        } else if (!part.isOpen()) {
+                            if (!resetPart(part)) {
+                                ioFailure = true;
+                                reply->abort();
+                                return;
+                            }
                         }
-                        received = 0;
-                    } else if (!part.isOpen()) {
-                        if (!resetPart(part)) {
-                            ioFailure = true;
-                            reply->abort();
-                            return;
+                        const QVariant lengthHeader = reply->header(QNetworkRequest::ContentLengthHeader);
+                        if (lengthHeader.isValid()) {
+                            bool lengthOk = false;
+                            const qint64 contentLength = lengthHeader.toLongLong(&lengthOk);
+                            if (!lengthOk || contentLength < 0) {
+                                invalidResponse = true;
+                                reply->abort();
+                                return;
+                            }
+                            responseTotal = contentLength;
                         }
-                    }
-                    const QVariant lengthHeader = reply->header(QNetworkRequest::ContentLengthHeader);
-                    if (lengthHeader.isValid()) {
-                        bool lengthOk = false;
-                        const qint64 contentLength = lengthHeader.toLongLong(&lengthOk);
-                        if (!lengthOk || contentLength < 0) {
+                        validator = responseValidator(reply);
+                        knownTotal = responseTotal;
+                        partialResponseUrl = responseUrl;
+                    } else if (status == 206) {
+                        qint64 first = -1;
+                        qint64 last = -1;
+                        qint64 total = -1;
+                        if (!parseContentRange(reply->rawHeader("Content-Range"), &first, &last, &total)
+                            || offset == 0 || first != offset || last != total - 1 || responseUrl != partialResponseUrl
+                            || !validatorMatches(reply, validator) || (knownTotal && *knownTotal != total)) {
                             invalidResponse = true;
                             reply->abort();
                             return;
                         }
-                        responseTotal = contentLength;
+                        const QVariant segmentLength = reply->header(QNetworkRequest::ContentLengthHeader);
+                        if (segmentLength.isValid() && segmentLength.toLongLong() != last - first + 1) {
+                            invalidResponse = true;
+                            reply->abort();
+                            return;
+                        }
+                        responseTotal = total;
+                        knownTotal = total;
+                        const QByteArray responseTag = responseValidator(reply);
+                        if (!responseTag.isEmpty())
+                            validator = responseTag;
                     }
-                    validator = responseValidator(reply);
-                    knownTotal = responseTotal;
-                    partialResponseUrl = responseUrl;
-                } else if (status == 206) {
-                    qint64 first = -1;
-                    qint64 last = -1;
-                    qint64 total = -1;
-                    if (!parseContentRange(reply->rawHeader("Content-Range"), &first, &last, &total)
-                        || offset == 0 || first != offset || last != total - 1 || responseUrl != partialResponseUrl
-                        || !validatorMatches(reply, validator) || (knownTotal && *knownTotal != total)) {
-                        invalidResponse = true;
-                        reply->abort();
+                    if ((status == 200 || status == 206) && !part.isOpen()) {
+                        const auto mode = offset > 0 && status == 206
+                            ? QIODevice::WriteOnly | QIODevice::Append
+                            : QIODevice::WriteOnly;
+                        if (!part.open(mode)) {
+                            ioFailure = true;
+                            reply->abort();
+                            return;
+                        }
+                    }
+                    resetIdleTimer();
+                };
+                const auto drainBody = [&] {
+                    prepareHeaders();
+                    if (!headersPrepared || (status != 200 && status != 206) || ioFailure || invalidResponse)
                         return;
-                    }
-                    const QVariant segmentLength = reply->header(QNetworkRequest::ContentLengthHeader);
-                    if (segmentLength.isValid() && segmentLength.toLongLong() != last - first + 1) {
-                        invalidResponse = true;
-                        reply->abort();
+                    const QByteArray data = reply->readAll();
+                    if (data.isEmpty())
                         return;
-                    }
-                    responseTotal = total;
-                    knownTotal = total;
-                    const QByteArray responseTag = responseValidator(reply);
-                    if (!responseTag.isEmpty())
-                        validator = responseTag;
-                }
-                if ((status == 200 || status == 206) && !part.isOpen()) {
-                    const auto mode = offset > 0 && status == 206
-                        ? QIODevice::WriteOnly | QIODevice::Append
-                        : QIODevice::WriteOnly;
-                    if (!part.open(mode)) {
+                    if (!writeAll(part, data.constData(), data.size())) {
                         ioFailure = true;
                         reply->abort();
                         return;
                     }
-                }
-                resetIdleTimer();
-            };
-            const auto drainBody = [&] {
-                prepareHeaders();
-                if (!headersPrepared || (status != 200 && status != 206) || ioFailure || invalidResponse)
-                    return;
-                const QByteArray data = reply->readAll();
-                if (data.isEmpty())
-                    return;
-                if (!writeAll(part, data.constData(), data.size())) {
-                    ioFailure = true;
-                    reply->abort();
-                    return;
-                }
-                received += data.size();
-                resetIdleTimer();
-                if (sourceIndex + 1 < candidates.size() && policy.minimumBytesPerSecond > 0) {
-                    if (!speedWindow.isValid()) speedWindow.start();
-                    speedWindowBytes += data.size();
-                    if (speedWindow.elapsed() >= policy.slowSpeedWindow.count()) {
-                        const double rate = speedWindowBytes * 1000.0 / speedWindow.elapsed();
-                        if (rate < policy.minimumBytesPerSecond) {
-                            slowSpeedTriggered = true;
-                            reply->abort();
-                            return;
+                    received += data.size();
+                    resetIdleTimer();
+                    if (sourceIndex + 1 < candidates.size() && policy.minimumBytesPerSecond > 0) {
+                        if (!speedWindow.isValid()) speedWindow.start();
+                        speedWindowBytes += data.size();
+                        if (speedWindow.elapsed() >= policy.slowSpeedWindow.count()) {
+                            const double rate = speedWindowBytes * 1000.0 / speedWindow.elapsed();
+                            if (rate < policy.minimumBytesPerSecond) {
+                                slowSpeedTriggered = true;
+                                reply->abort();
+                                return;
+                            }
+                            speedWindow.restart();
+                            speedWindowBytes = 0;
                         }
-                        speedWindow.restart();
-                        speedWindowBytes = 0;
                     }
-                }
-                if (progress)
-                    progress(received, responseTotal);
-            };
+                    if (progress)
+                        progress(received, responseTotal);
+                };
 
-            QObject::connect(reply, &QNetworkReply::metaDataChanged, &loop, [&] {
-                prepareHeaders();
-            });
-            QObject::connect(reply, &QIODevice::readyRead, &loop, [&] {
-                drainBody();
-            });
-            QObject::connect(reply, &QNetworkReply::finished, &loop, [&] {
-                drainBody();
-                loop.quit();
-            });
-            QObject::connect(&idleTimer, &QTimer::timeout, &loop, [&] {
-                timedOut = true;
-                reply->abort();
-            });
-            QObject::connect(&cancellationTimer, &QTimer::timeout, &loop, [&] {
-                if (isCancelled(cancelled)) {
-                    wasCancelled = true;
+                QObject::connect(reply, &QNetworkReply::metaDataChanged, &loop, [&] {
+                    prepareHeaders();
+                });
+                QObject::connect(reply, &QIODevice::readyRead, &loop, [&] {
+                    drainBody();
+                });
+                QObject::connect(reply, &QNetworkReply::finished, &loop, [&] {
+                    drainBody();
+                    loop.quit();
+                });
+                QObject::connect(&idleTimer, &QTimer::timeout, &loop, [&] {
+                    timedOut = true;
                     reply->abort();
-                }
-            });
-            resetIdleTimer();
-            cancellationTimer.start();
-            if (!reply->isFinished())
-                loop.exec();
-            else
-                drainBody();
-            idleTimer.stop();
-            cancellationTimer.stop();
-            if (part.isOpen()) {
-                if (!part.flush())
-                    ioFailure = true;
-                part.close();
-            }
-
-            const auto replyError = reply->error();
-            if (replyError != QNetworkReply::SslHandshakeFailedError)
-                consecutiveTlsFailures = 0;
-            const auto finalUrl = reply->url();
-            reply->deleteLater();
-
-            if (wasCancelled || isCancelled(cancelled))
-                return fail(ErrorKind::Cancelled);
-            if (ioFailure)
-                return fail(ErrorKind::Io);
-            if (slowSpeedTriggered) {
-                lastError = ErrorKind::Network;
-                retrySameSource = false;
-            } else if (invalidResponse) {
-                lastError = ErrorKind::Protocol;
-                if (!resetPart(part))
-                    return fail(ErrorKind::Io);
-                validator.clear();
-                knownTotal.reset();
-                partialResponseUrl.clear();
-                retrySameSource = true;
-            } else if (timedOut) {
-                lastError = ErrorKind::Timeout;
-                retrySameSource = true;
-            } else if (status >= 200 && status < 300 && replyError == QNetworkReply::NoError
-                && sourceIsSafe(finalUrl)
-                && (source.scheme() != QStringLiteral("https") || finalUrl.scheme() == QStringLiteral("https"))) {
-                if (status != 200 && status != 206) {
-                    lastError = ErrorKind::Protocol;
-                    retrySameSource = true;
-                } else if (responseTotal.has_value() && received != *responseTotal) {
-                    lastError = ErrorKind::Protocol;
-                    retrySameSource = true;
-                } else if (!part.open(QIODevice::ReadOnly)) {
-                    return fail(ErrorKind::Io);
-                } else {
-                    const qint64 finalSize = part.size();
+                });
+                QObject::connect(&cancellationTimer, &QTimer::timeout, &loop, [&] {
+                    if (isCancelled(cancelled)) {
+                        wasCancelled = true;
+                        reply->abort();
+                    }
+                });
+                resetIdleTimer();
+                cancellationTimer.start();
+                if (!reply->isFinished())
+                    loop.exec();
+                else
+                    drainBody();
+                idleTimer.stop();
+                cancellationTimer.stop();
+                if (part.isOpen()) {
+                    if (!part.flush())
+                        ioFailure = true;
                     part.close();
-                    if (responseTotal.has_value() && finalSize != *responseTotal) {
+                }
+
+                const auto replyError = reply->error();
+                if (replyError != QNetworkReply::SslHandshakeFailedError)
+                    consecutiveTlsFailures = 0;
+                const auto finalUrl = reply->url();
+                reply->deleteLater();
+
+                if (wasCancelled || isCancelled(cancelled))
+                    return fail(ErrorKind::Cancelled);
+                if (ioFailure)
+                    return fail(ErrorKind::Io);
+                if (slowSpeedTriggered) {
+                    lastError = ErrorKind::Network;
+                    retrySameSource = false;
+                    roundTransient = true;
+                } else if (invalidResponse) {
+                    lastError = ErrorKind::Protocol;
+                    if (!resetPart(part))
+                        return fail(ErrorKind::Io);
+                    validator.clear();
+                    knownTotal.reset();
+                    partialResponseUrl.clear();
+                    retrySameSource = true;
+                } else if (timedOut) {
+                    lastError = ErrorKind::Timeout;
+                    retrySameSource = true;
+                } else if (status >= 200 && status < 300 && replyError == QNetworkReply::NoError
+                    && sourceIsSafe(finalUrl)
+                    && (source.scheme() != QStringLiteral("https") || finalUrl.scheme() == QStringLiteral("https"))) {
+                    if (status != 200 && status != 206) {
                         lastError = ErrorKind::Protocol;
                         retrySameSource = true;
+                    } else if (responseTotal.has_value() && received != *responseTotal) {
+                        lastError = ErrorKind::Protocol;
+                        retrySameSource = true;
+                    } else if (!part.open(QIODevice::ReadOnly)) {
+                        return fail(ErrorKind::Io);
                     } else {
-                        QByteArray actualHash;
-                        if (!expectedSha256.isEmpty()) {
-                            if (!hashFile(part.fileName(), &actualHash, cancelled))
-                                return fail(isCancelled(cancelled) ? ErrorKind::Cancelled : ErrorKind::Io);
-                            if (actualHash.compare(expectedSha256.toLower(), Qt::CaseInsensitive) != 0) {
-                                integrityFailure = true;
-                                lastError = ErrorKind::Integrity;
-                                if (!resetPart(part))
-                                    return fail(ErrorKind::Io);
-                                validator.clear();
-                                knownTotal.reset();
-                                partialResponseUrl.clear();
-                                break;
+                        const qint64 finalSize = part.size();
+                        part.close();
+                        if (responseTotal.has_value() && finalSize != *responseTotal) {
+                            lastError = ErrorKind::Protocol;
+                            retrySameSource = true;
+                        } else {
+                            QByteArray actualHash;
+                            if (!expectedSha256.isEmpty()) {
+                                if (!hashFile(part.fileName(), &actualHash, cancelled))
+                                    return fail(isCancelled(cancelled) ? ErrorKind::Cancelled : ErrorKind::Io);
+                                if (actualHash.compare(expectedSha256.toLower(), Qt::CaseInsensitive) != 0) {
+                                    integrityFailure = true;
+                                    lastError = ErrorKind::Integrity;
+                                    if (!resetPart(part))
+                                        return fail(ErrorKind::Io);
+                                    validator.clear();
+                                    knownTotal.reset();
+                                    partialResponseUrl.clear();
+                                    break;
+                                }
                             }
+                            if (isCancelled(cancelled))
+                                return fail(ErrorKind::Cancelled);
+                            if (!commitPart(part.fileName(), fullDestination, cancelled))
+                                return fail(isCancelled(cancelled) ? ErrorKind::Cancelled : ErrorKind::Io);
+                            result.error = ErrorKind::None;
+                            result.message.clear();
+                            result.sourceIndex = sourceIndex;
+                            result.bytes = finalSize;
+                            result.totalBytes = responseTotal;
+                            return result;
                         }
-                        if (isCancelled(cancelled))
-                            return fail(ErrorKind::Cancelled);
-                        if (!commitPart(part.fileName(), fullDestination, cancelled))
-                            return fail(isCancelled(cancelled) ? ErrorKind::Cancelled : ErrorKind::Io);
-                        result.error = ErrorKind::None;
-                        result.message.clear();
-                        result.sourceIndex = sourceIndex;
-                        result.bytes = finalSize;
-                        result.totalBytes = responseTotal;
-                        return result;
                     }
-                }
-            } else if (status == 416 && offset > 0) {
-                lastError = ErrorKind::Protocol;
-                if (!resetPart(part))
-                    return fail(ErrorKind::Io);
-                validator.clear();
-                knownTotal.reset();
-                partialResponseUrl.clear();
-                retrySameSource = true;
-            } else if (status != 0 && !(status >= 200 && status < 300 && replyError != QNetworkReply::NoError)) {
-                if (hasRetryableHttpStatus(status)) {
-                    lastError = ErrorKind::Http;
+                } else if (status == 416 && offset > 0) {
+                    lastError = ErrorKind::Protocol;
+                    if (!resetPart(part))
+                        return fail(ErrorKind::Io);
+                    validator.clear();
+                    knownTotal.reset();
+                    partialResponseUrl.clear();
+                    retrySameSource = true;
+                } else if (status != 0 && !(status >= 200 && status < 300 && replyError != QNetworkReply::NoError)) {
+                    if (hasRetryableHttpStatus(status)) {
+                        lastError = ErrorKind::Http;
+                        retrySameSource = true;
+                    } else {
+                        lastError = ErrorKind::Http;
+                        retrySameSource = false;
+                    }
+                } else if (replyError == QNetworkReply::SslHandshakeFailedError) {
+                    lastError = ErrorKind::Tls;
+                    ++consecutiveTlsFailures;
+                    if (consecutiveTlsFailures >= policy.maxConsecutiveTlsFailures)
+                        return fail(ErrorKind::Tls);
+                    retrySameSource = true;
+                } else if (hasRetryableNetworkError(replyError)) {
+                    lastError = replyError == QNetworkReply::TimeoutError
+                        || replyError == QNetworkReply::ProxyTimeoutError
+                        ? ErrorKind::Timeout : ErrorKind::Network;
                     retrySameSource = true;
                 } else {
-                    lastError = ErrorKind::Http;
+                    lastError = ErrorKind::Network;
                     retrySameSource = false;
                 }
-            } else if (replyError == QNetworkReply::SslHandshakeFailedError) {
-                lastError = ErrorKind::Tls;
-                ++consecutiveTlsFailures;
-                if (consecutiveTlsFailures >= policy.maxConsecutiveTlsFailures)
-                    return fail(ErrorKind::Tls);
-                retrySameSource = true;
-            } else if (hasRetryableNetworkError(replyError)) {
-                lastError = replyError == QNetworkReply::TimeoutError
-                    || replyError == QNetworkReply::ProxyTimeoutError
-                    ? ErrorKind::Timeout : ErrorKind::Network;
-                retrySameSource = true;
-            } else {
-                lastError = ErrorKind::Network;
-                retrySameSource = false;
-            }
 
-            if (retrySameSource && offset > 0 && validator.isEmpty()) {
-                if (!resetPart(part))
-                    return fail(ErrorKind::Io);
+                if (retrySameSource && offset > 0 && validator.isEmpty()) {
+                    if (!resetPart(part))
+                        return fail(ErrorKind::Io);
+                }
+                if (!retrySameSource)
+                    break;
+                if (sourceAttempt + 1 >= policy.attemptsPerSource
+                    || totalAttempts >= policy.maxTotalAttempts)
+                    break;
+                if (!waitBeforeRetry(sourceAttempt + 1))
+                    return fail(ErrorKind::Cancelled);
             }
-            if (!retrySameSource)
-                break;
-            if (sourceAttempt + 1 >= policy.attemptsPerSource
-                || totalAttempts >= policy.maxTotalAttempts)
-                break;
-            if (!waitBeforeRetry(sourceAttempt + 1))
-                return fail(ErrorKind::Cancelled);
+            if (retrySameSource)
+                roundTransient = true;
         }
-        if (integrityFailure && sourceIndex + 1 >= candidates.size())
-            return fail(ErrorKind::Integrity);
-    }
 
-    if (integrityFailure)
-        return fail(ErrorKind::Integrity);
-    if (totalAttempts >= policy.maxTotalAttempts && lastError != ErrorKind::Http)
-        return fail(ErrorKind::RetryExhausted);
-    return fail(lastError == ErrorKind::None ? ErrorKind::Http : lastError);
+        if (!roundTransient) {
+            if (integrityFailure)
+                return fail(ErrorKind::Integrity);
+            if (totalAttempts >= policy.maxTotalAttempts && lastError != ErrorKind::Http)
+                return fail(ErrorKind::RetryExhausted);
+            return fail(lastError == ErrorKind::None ? ErrorKind::Http : lastError);
+        }
+
+        if (totalAttempts >= policy.maxTotalAttempts)
+            return fail(integrityFailure ? ErrorKind::Integrity : ErrorKind::RetryExhausted);
+        if (!waitBeforeRetry(++round))
+            return fail(ErrorKind::Cancelled);
+    }
 }
 
 namespace route_detail {

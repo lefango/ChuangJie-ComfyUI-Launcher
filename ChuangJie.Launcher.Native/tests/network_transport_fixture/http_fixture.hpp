@@ -31,6 +31,7 @@ struct HttpReply {
     int bodyChunkSize = 0;
     int bodyChunkDelayMs = 0;
     int closeAfterBodyBytes = -1;
+    int disconnectDelayMs = 0;
 };
 
 class HttpFixture final : public QObject {
@@ -149,7 +150,13 @@ private:
             ? qMin(reply.body.size(), reply.closeAfterBodyBytes)
             : reply.body.size();
         if (offset >= bodyLimit) {
-            socket->disconnectFromHost();
+            if (reply.disconnectDelayMs > 0)
+                QTimer::singleShot(reply.disconnectDelayMs, this, [socket] {
+                    if (socket)
+                        socket->disconnectFromHost();
+                });
+            else
+                socket->disconnectFromHost();
             return;
         }
 
@@ -159,7 +166,13 @@ private:
         socket->flush();
         const int nextOffset = offset + count;
         if (nextOffset >= bodyLimit) {
-            socket->disconnectFromHost();
+            if (reply.disconnectDelayMs > 0)
+                QTimer::singleShot(reply.disconnectDelayMs, this, [socket] {
+                    if (socket)
+                        socket->disconnectFromHost();
+                });
+            else
+                socket->disconnectFromHost();
             return;
         }
         QTimer::singleShot(qMax(0, reply.bodyChunkDelayMs), this,

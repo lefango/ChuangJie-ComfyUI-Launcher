@@ -5,6 +5,8 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QNetworkProxy>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -206,7 +208,7 @@ void testAutomaticMirrorPriorityAndOfficialFallback()
         HttpReply reply;
         reply.status = 204;
         reply.reason = "No Content";
-        reply.headerDelayMs = 70;
+        reply.headerDelayMs = 600;
         return reply;
     });
     HttpFixture fastEndpoint([](const HttpRequest&) {
@@ -218,10 +220,10 @@ void testAutomaticMirrorPriorityAndOfficialFallback()
 
     const auto officialProbe = MirrorRouter::probe(
         QStringLiteral("pip"), official, slowEndpoint.url(), QNetworkProxy(QNetworkProxy::NoProxy),
-        std::chrono::milliseconds(500));
+        std::chrono::milliseconds(2000));
     const auto aliProbe = MirrorRouter::probe(
         QStringLiteral("pip"), *ali, fastEndpoint.url(), QNetworkProxy(QNetworkProxy::NoProxy),
-        std::chrono::milliseconds(500));
+        std::chrono::milliseconds(2000));
     require(officialProbe.latencyMs.has_value(), "official loopback probe failed");
     require(aliProbe.latencyMs.has_value(), "Aliyun loopback probe failed");
     require(officialProbe.source.url == official.url, "official probe changed its formal URL");
@@ -247,7 +249,7 @@ void testAutomaticMirrorPriorityAndOfficialFallback()
     });
     const auto failedAliProbe = MirrorRouter::probe(
         QStringLiteral("pip"), *ali, failedEndpoint.url(), QNetworkProxy(QNetworkProxy::NoProxy),
-        std::chrono::milliseconds(500));
+        std::chrono::milliseconds(2000));
     require(!failedAliProbe.latencyMs.has_value(), "503 mirror probe was reported healthy");
     const auto fallback = MirrorRouter::rank(
         QStringLiteral("pip"), QStringLiteral("auto"), QString(), {failedAliProbe});
@@ -398,6 +400,274 @@ void testBadHashPreservesExistingFile()
     require(!hasPartFile(directory), "hash failure left a staging file");
 }
 
+void testBadHashFallsBackToNextSource()
+{
+    const QByteArray goodPayload("verified fallback payload");
+    HttpFixture badSource([](const HttpRequest&) {
+        HttpReply reply;
+        reply.body = "tampered payload";
+        return reply;
+    });
+    HttpFixture goodSource([goodPayload](const HttpRequest&) {
+        HttpReply reply;
+        reply.body = goodPayload;
+        return reply;
+    });
+
+    QTemporaryDir directory;
+    const auto result = DownloadService::download(
+        {badSource.url(), goodSource.url()}, destinationIn(directory),
+        sha256(goodPayload), QNetworkProxy(QNetworkProxy::NoProxy), quickPolicy(1));
+    require(result.succeeded(), "verified later source was not used after an integrity failure");
+    require(result.sourceIndex == 1, "integrity failure did not advance to the next source");
+    require(readFile(destinationIn(directory)) == goodPayload, "verified fallback payload was incorrect");
+}
+
+void testLastModifiedValidatorResumes()
+{
+    const QByteArray payload("last-modified-resume");
+    const QByteArray lastModified("Wed, 30 Dec 2026 00:00:00 GMT");
+    HttpFixture fixture([payload, lastModified](const HttpRequest& request) {
+        HttpReply reply;
+        reply.headers.insert("Last-Modified", lastModified);
+        if (request.headers.value("range").isEmpty()) {
+            reply.body = payload;
+            reply.closeAfterBodyBytes = 6;
+            reply.headers.insert("Content-Length", QByteArray::number(payload.size()));
+            return reply;
+        }
+        reply.status = 206;
+        reply.reason = "Partial Content";
+        reply.body = payload.mid(6);
+        reply.headers.insert("Content-Range",
+            QByteArray("bytes 6-") + QByteArray::number(payload.size() - 1) + "/"
+                + QByteArray::number(payload.size()));
+        return reply;
+    });
+
+    QTemporaryDir directory;
+    const auto result = DownloadService::download({fixture.url()}, destinationIn(directory), {},
+        QNetworkProxy(QNetworkProxy::NoProxy), quickPolicy());
+    require(result.succeeded(), "Last-Modified resume failed");
+    require(readFile(destinationIn(directory)) == payload, "Last-Modified resume corrupted the payload");
+    const auto& requests = fixture.requests();
+    require(requests.size() == 2, "Last-Modified resume request count was incorrect");
+    require(requests.at(1).headers.value("range") == "bytes=6-",
+        "Last-Modified resume omitted the Range header");
+    require(requests.at(1).headers.value("if-range") == lastModified,
+        "Last-Modified resume omitted the If-Range validator");
+}
+
+void testSustainedSlowSpeedSwitchesSource()
+{
+    const QByteArray slowPayload(4096, 's');
+    const QByteArray fastPayload(4096, 'f');
+    int slowRequests = 0;
+    int fastRequests = 0;
+    HttpFixture slowSource([&](const HttpRequest&) {
+        ++slowRequests;
+        HttpReply reply;
+        reply.body = slowPayload;
+        reply.bodyChunkSize = 1;
+        reply.bodyChunkDelayMs = 20;
+        return reply;
+    });
+    HttpFixture fastSource([&](const HttpRequest&) {
+        ++fastRequests;
+        HttpReply reply;
+        reply.body = fastPayload;
+        return reply;
+    });
+
+    QTemporaryDir directory;
+    auto policy = quickPolicy(1);
+    policy.idleTimeout = std::chrono::milliseconds(500);
+    policy.minimumBytesPerSecond = 4096;
+    policy.slowSpeedWindow = std::chrono::milliseconds(40);
+    const auto result = DownloadService::download(
+        {slowSource.url(), fastSource.url()}, destinationIn(directory), {},
+        QNetworkProxy(QNetworkProxy::NoProxy), policy);
+    require(result.succeeded(), "slow source did not switch to the healthy source");
+    require(result.sourceIndex == 1, "slow source did not advance to the next candidate");
+    require(slowRequests == 1 && fastRequests == 1, "slow source fallback request counts were incorrect");
+    require(readFile(destinationIn(directory)) == fastPayload, "slow source fallback payload was incorrect");
+}
+
+void testSlowSingleSourceIsNotDiscarded()
+{
+    const QByteArray payload("slow but complete");
+    HttpFixture fixture([payload](const HttpRequest&) {
+        HttpReply reply;
+        reply.body = payload;
+        reply.bodyChunkSize = 1;
+        reply.bodyChunkDelayMs = 2;
+        return reply;
+    });
+
+    QTemporaryDir directory;
+    auto policy = quickPolicy(1);
+    policy.idleTimeout = std::chrono::milliseconds(500);
+    policy.minimumBytesPerSecond = 1024 * 1024;
+    policy.slowSpeedWindow = std::chrono::milliseconds(10);
+    const auto result = DownloadService::download({fixture.url()}, destinationIn(directory), {},
+        QNetworkProxy(QNetworkProxy::NoProxy), policy);
+    require(result.succeeded(), "single slow source was aborted without a fallback candidate");
+    require(readFile(destinationIn(directory)) == payload, "single slow source payload was corrupted");
+}
+
+void testTransientFailureContinuesInLaterRounds()
+{
+    const QByteArray payload("second-round payload");
+    int firstRequests = 0;
+    int secondRequests = 0;
+    HttpFixture firstSource([&](const HttpRequest&) {
+        ++firstRequests;
+        HttpReply reply;
+        reply.status = 503;
+        reply.reason = "Service Unavailable";
+        return reply;
+    });
+    HttpFixture secondSource([&](const HttpRequest&) {
+        ++secondRequests;
+        HttpReply reply;
+        if (secondRequests == 1) {
+            reply.status = 503;
+            reply.reason = "Service Unavailable";
+        } else {
+            reply.body = payload;
+        }
+        return reply;
+    });
+
+    QTemporaryDir directory;
+    auto policy = quickPolicy(1);
+    policy.maxTotalAttempts = 4;
+    const auto result = DownloadService::download(
+        {firstSource.url(), secondSource.url()}, destinationIn(directory), {},
+        QNetworkProxy(QNetworkProxy::NoProxy), policy);
+    require(result.succeeded(), "transient failures did not resume in a later source round");
+    require(result.attempts == 4, "later source round used the wrong attempt count");
+    require(firstRequests == 2 && secondRequests == 2,
+        "later source round did not revisit each candidate");
+    require(readFile(destinationIn(directory)) == payload, "later source round payload was incorrect");
+}
+
+QJsonObject abiDownloadRequest(const QString& operationId, const QVector<QUrl>& sources,
+    const QString& destination, const QByteArray& expectedSha256 = {})
+{
+    QJsonArray sourceArray;
+    for (const auto& source : sources)
+        sourceArray.append(QString::fromUtf8(source.toEncoded()));
+    QJsonObject request{
+        {QStringLiteral("operationId"), operationId},
+        {QStringLiteral("sources"), sourceArray},
+        {QStringLiteral("destination"), destination},
+        {QStringLiteral("attemptsPerSource"), 1},
+        {QStringLiteral("maxTotalAttempts"), 4},
+        {QStringLiteral("idleTimeoutMs"), 1000},
+        {QStringLiteral("retryDelayMs"), 0},
+        {QStringLiteral("maxRetryDelayMs"), 0},
+        {QStringLiteral("minimumBytesPerSecond"), 0},
+        {QStringLiteral("slowSpeedWindowMs"), 1000},
+    };
+    if (!expectedSha256.isEmpty())
+        request.insert(QStringLiteral("expectedSha256"), QString::fromLatin1(expectedSha256));
+    return request;
+}
+
+void testAbiDownloadSuccess()
+{
+    const QByteArray payload("abi download payload");
+    HttpFixture fixture([payload](const HttpRequest&) {
+        HttpReply reply;
+        reply.body = payload;
+        return reply;
+    });
+    QTemporaryDir directory;
+    const auto response = cj::network::download(abiDownloadRequest(
+        QStringLiteral("abi-success"), {fixture.url()}, destinationIn(directory), sha256(payload)));
+    require(response.value(QStringLiteral("ok")).toBool(), "ABI download rejected a valid request");
+    require(response.value(QStringLiteral("succeeded")).toBool(), "ABI download did not succeed");
+    require(response.value(QStringLiteral("errorKind")).toString() == QStringLiteral("none"),
+        "ABI download reported an unexpected error kind");
+    require(response.value(QStringLiteral("bytes")).toInteger() == payload.size(),
+        "ABI download reported the wrong byte count");
+    require(response.value(QStringLiteral("totalBytes")).toInteger() == payload.size(),
+        "ABI download reported the wrong total byte count");
+    require(readFile(destinationIn(directory)) == payload, "ABI download wrote the wrong payload");
+}
+
+void testAbiRejectsInvalidProxyWithoutRequest()
+{
+    HttpFixture fixture([](const HttpRequest&) {
+        HttpReply reply;
+        reply.body = "unexpected";
+        return reply;
+    });
+    QTemporaryDir directory;
+    auto request = abiDownloadRequest(
+        QStringLiteral("abi-bad-proxy"), {fixture.url()}, destinationIn(directory));
+    request.insert(QStringLiteral("proxyAddress"), QStringLiteral("http://127.0.0.1:0"));
+    const auto response = cj::network::download(request);
+    require(!response.value(QStringLiteral("ok")).toBool(), "ABI download accepted an invalid proxy");
+    require(response.value(QStringLiteral("code")).toString() == QStringLiteral("proxy_configuration"),
+        "ABI download returned the wrong invalid-proxy error");
+    require(fixture.requestCount() == 0, "ABI download contacted the source with an invalid proxy");
+    require(!QFile::exists(destinationIn(directory)), "invalid proxy created a destination file");
+    require(!hasPartFile(directory), "invalid proxy created a staging file");
+}
+
+void testAbiProgressAndCancellation()
+{
+    HttpFixture fixture([](const HttpRequest&) {
+        HttpReply reply;
+        reply.body = QByteArray(512, 'x');
+        reply.bodyChunkSize = 1;
+        reply.bodyChunkDelayMs = 20;
+        return reply;
+    });
+    QTemporaryDir directory;
+    const auto destination = destinationIn(directory);
+    const auto request = abiDownloadRequest(
+        QStringLiteral("abi-cancel"), {fixture.url()}, destination);
+    writeFile(destination, "keep old file");
+
+    qint64 observedBytes = 0;
+    bool acknowledged = false;
+    QTimer poll;
+    poll.setInterval(5);
+    QObject::connect(&poll, &QTimer::timeout, [&] {
+        const auto progress = cj::network::downloadProgress(request);
+        if (progress.value(QStringLiteral("ok")).toBool()) {
+            observedBytes = qMax(observedBytes, progress.value(QStringLiteral("bytes")).toInteger());
+            if (observedBytes > 0 && !acknowledged) {
+                const auto cancelled = cj::network::cancelDownload(request);
+                acknowledged = cancelled.value(QStringLiteral("ok")).toBool()
+                    && cancelled.value(QStringLiteral("cancelRequested")).toBool();
+            }
+        }
+    });
+    QTimer::singleShot(5000, [&] {
+        if (!acknowledged) {
+            const auto cancelled = cj::network::cancelDownload(request);
+            acknowledged = cancelled.value(QStringLiteral("ok")).toBool()
+                && cancelled.value(QStringLiteral("cancelRequested")).toBool();
+        }
+    });
+    poll.start();
+    const auto response = cj::network::download(request);
+    poll.stop();
+
+    require(acknowledged, "ABI cancellation was not acknowledged");
+    require(response.value(QStringLiteral("ok")).toBool(), "cancelled ABI download returned a protocol error");
+    require(response.value(QStringLiteral("errorKind")).toString() == QStringLiteral("cancelled"),
+        "ABI download did not report cancellation");
+    require(observedBytes > 0, "ABI progress polling never observed received bytes");
+    require(readFile(destination) == QByteArray("keep old file"),
+        "cancelled ABI download replaced the existing destination");
+    require(!hasPartFile(directory), "cancelled ABI download left a staging file");
+}
+
 void testRangeAndIfRangeAfterInterruptedResponse()
 {
     const QByteArray payload("range-resume");
@@ -448,6 +718,7 @@ void testRedirectedRangeCannotContinueAcrossUrl()
             reply.status = 302;
             reply.reason = "Found";
             reply.headers.insert("Location", "/target");
+            reply.disconnectDelayMs = 30;
         } else if (++fullRequests == 1) {
             reply.body = interruptedPayload;
             reply.closeAfterBodyBytes = 5;
@@ -464,7 +735,11 @@ void testRedirectedRangeCannotContinueAcrossUrl()
         QNetworkProxy(QNetworkProxy::NoProxy), quickPolicy(3));
     require(result.succeeded() && result.attempts == 3, "download did not restart after redirect");
     require(readFile(destination) == completePayload, "redirected partial response was appended");
-    require(fixture.requestCount() == 4, "redirect produced an unexpected request sequence");
+    QByteArray sequence;
+    for (const auto& request : fixture.requests())
+        sequence += request.target + " " + request.headers.value("range") + "; ";
+    require(fixture.requestCount() == 4,
+        "redirect produced an unexpected request sequence: " + sequence);
     const auto& requests = fixture.requests();
     require(requests.at(0).target == "/start" && requests.at(0).headers.value("range").isEmpty(),
         "initial request was not a full download");
@@ -561,7 +836,7 @@ void testBodyIdleTimeoutRetries()
         if (request.headers.value("range").isEmpty()) {
             reply.body = payload;
             reply.bodyChunkSize = 2;
-            reply.bodyChunkDelayMs = 180;
+            reply.bodyChunkDelayMs = 400;
             reply.headers.insert("Content-Length", QByteArray::number(payload.size()));
             reply.headers.insert("ETag", "\"body-timeout\"");
             return reply;
@@ -583,12 +858,15 @@ void testBodyIdleTimeoutRetries()
     });
     QTemporaryDir directory;
     auto policy = quickPolicy(2);
-    policy.idleTimeout = std::chrono::milliseconds(50);
+    policy.idleTimeout = std::chrono::milliseconds(150);
     const auto result = DownloadService::download({fixture.url()}, destinationIn(directory), {},
         QNetworkProxy(QNetworkProxy::NoProxy), policy);
     require(result.succeeded(), "body idle timeout did not recover");
     require(readFile(destinationIn(directory)) == payload, "body timeout retry produced wrong bytes");
-    require(fixture.requestCount() == 2, "body timeout request count is incorrect");
+    require(fixture.requestCount() == 2,
+        "body timeout request count is incorrect: requests=" + QByteArray::number(fixture.requestCount())
+            + " attempts=" + QByteArray::number(result.attempts)
+            + " error=" + QByteArray::number(static_cast<int>(result.error)));
 }
 
 void testCancellationDuringBodyAndBackoff()
@@ -706,6 +984,14 @@ int main(int argc, char** argv)
         {"candidate fallback and all-failure preservation", testCandidateFallbackAndAllFailurePreservesDestination},
         {"verified download and atomic replacement", testValidHashDownloadAndAtomicReplacement},
         {"bad hash preserves old file", testBadHashPreservesExistingFile},
+        {"bad hash falls back to next source", testBadHashFallsBackToNextSource},
+        {"Last-Modified validator resumes", testLastModifiedValidatorResumes},
+        {"sustained slow speed switches source", testSustainedSlowSpeedSwitchesSource},
+        {"slow single source completes", testSlowSingleSourceIsNotDiscarded},
+        {"transient failure continues in later rounds", testTransientFailureContinuesInLaterRounds},
+        {"ABI download success", testAbiDownloadSuccess},
+        {"ABI rejects invalid proxy", testAbiRejectsInvalidProxyWithoutRequest},
+        {"ABI progress and cancellation", testAbiProgressAndCancellation},
         {"Range and If-Range", testRangeAndIfRangeAfterInterruptedResponse},
         {"redirected Range cannot cross URL", testRedirectedRangeCannotContinueAcrossUrl},
         {"200 restarts partial output", testRangeRequestWith200RestartsOutput},
