@@ -267,7 +267,7 @@ try:
         check('rapid reverse navigation keeps six single DOMs', run('return h.routes.every(r=>document.querySelectorAll("#page-"+r).length===1)'))
         page.emulate_media(reduced_motion='reduce')
 
-        for theme in ['light', 'dark']:
+        for theme in ['gold', 'aurora', 'nebula']:
             run('h.reset(); document.documentElement.dataset.theme=arg', theme)
             for route in ['versions', 'plugins', 'python', 'torch', 'packages', 'git']:
                 nav(route)

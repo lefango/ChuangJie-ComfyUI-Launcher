@@ -233,11 +233,12 @@
   window.addEventListener("pageshow", event => { if (event.persisted) restoreVisiblePage(); });
 
   function setTheme(theme) {
-    const value = theme === "dark" ? "dark" : "light";
+    const candidate = String(theme ?? "").trim().toLowerCase();
+    const value = candidate === "aurora" || candidate === "nebula" ? candidate : "gold";
     document.documentElement.dataset.theme = value;
     localStorage.setItem("chuangjie-launcher-theme", value);
     const color = $("meta[name=theme-color]");
-    if (color) color.content = value === "dark" ? "#1c1e21" : "#f7f8fa";
+    if (color) color.content = value === "aurora" ? "#091522" : value === "nebula" ? "#140f20" : "#080808";
     $$('[data-theme]').forEach(button => {
       const selected = button.dataset.theme === value;
       button.classList.toggle("selected", selected);
@@ -660,6 +661,7 @@
     mergeComponentPages(next?.componentPages, changedEnvironment);
     setTheme(state.theme);
     putText("#appVersion", state.appVersion);
+    putText("#settingsLauncherVersion", state.appVersion);
     putText("#homeLauncherVersion", state.appVersion);
     putText("#homeEnvironmentPath", state.environment?.comfyPath);
     putText("#homeProductName", "ComfyUI");
@@ -973,8 +975,8 @@
 
   window.chrome?.webview?.addEventListener("message", receive);
   window.launcherUi = { navigate, setTheme, appendLog: line => receive({ data: { type: "log", line } }) };
-  const savedTheme = localStorage.getItem("chuangjie-launcher-theme");
-  setTheme(savedTheme === "dark" ? "dark" : "light");
+  const savedTheme = window.launcherInitialTheme || localStorage.getItem("chuangjie-launcher-theme");
+  setTheme(savedTheme);
   const initialPage = location.hash.slice(1);
   navigate(versionPages.has(initialPage) || advancedPages.has(initialPage) || modelPages.has(initialPage) || ["settings", "materials"].includes(initialPage) ? initialPage : "home");
   renderComponents();

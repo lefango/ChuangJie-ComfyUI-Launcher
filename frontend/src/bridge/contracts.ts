@@ -1,16 +1,15 @@
 // Wire names follow the existing System.Text.Json (Web) contract.
-export type Theme = "gold" | "aurora" | "nebula" | "light"
+export type Theme = "gold" | "aurora" | "nebula"
 
 export const themeNames: Record<Theme, string> = {
   gold: "黑曜鎏金",
   aurora: "极光冰境",
   nebula: "绮紫星轨",
-  light: "云水青瓷",
 }
 
 export function normalizeTheme(theme: unknown): Theme {
   const value = String(theme ?? "").trim().toLowerCase()
-  if (value === "aurora" || value === "nebula" || value === "light") return value
+  if (value === "aurora" || value === "nebula") return value
   return "gold"
 }
 

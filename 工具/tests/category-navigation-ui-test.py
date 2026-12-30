@@ -24,7 +24,7 @@ def main():
             'chromium_headless_shell-*/chrome-headless-shell-win64/chrome-headless-shell.exe'))
         browser = pw.chromium.launch(headless=True, **({'executable_path': str(shells[-1])} if shells else {}))
         for mode in ('online', 'offline'):
-            for theme in ('light', 'dark'):
+            for theme in ('gold', 'aurora', 'nebula'):
                 context = browser.new_context(viewport={'width': 1040, 'height': 800})
                 context.add_init_script(script=fixture)
                 page = context.new_page()

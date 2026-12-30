@@ -42,7 +42,6 @@
   }
 }
 .launch-scene::before { content: ""; z-index: -1; background: linear-gradient(90deg, var(--window) 0, transparent 49%); }
-[data-theme="light"] .launch-scene::before { background: linear-gradient(90deg,#eff7f4 8%, transparent 58%); }
 .scene-dust {
   background: radial-gradient(circle at 40% 34%, var(--highlight) 0, transparent 1.7px) 0 0 / 137px 117px,
     radial-gradient(circle at 28% 63%, var(--highlight) 0, transparent 1.5px) 0 0 / 213px 179px;
@@ -160,7 +159,7 @@
 @container dashboard (max-width: 510px) {
   .launch-scene { padding: 124px 17px 20px; align-items: end; }
   .launch-scene .scene-art img { object-position: 76% 50%; height: 230px; }
-  .launch-scene::before, [data-theme="light"] .launch-scene::before { background: linear-gradient(transparent 12%, var(--window) 63%); }
+  .launch-scene::before { background: linear-gradient(transparent 12%, var(--window) 63%); }
   .scene-title { gap: 10px; }
   .scene-title h1 { font-size: 37px; }
   .launch-identity { margin: 12px 0 20px; font-size: 13px; gap: 10px; }

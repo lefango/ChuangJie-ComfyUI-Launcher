@@ -6,7 +6,7 @@ import { normalizeTheme, type ComponentPageState, type HostMessage, type Launche
 export function applyTheme(theme: unknown) {
   const value = normalizeTheme(theme)
   document.documentElement.dataset.theme = value
-  document.documentElement.classList.toggle("dark", value !== "light")
+  document.documentElement.classList.add("dark")
   try { localStorage.setItem("chuangjie-launcher-theme", value) } catch { /* Host config remains authoritative. */ }
   if (current.theme !== value) {
     current = { ...current, theme: value }

@@ -8,10 +8,9 @@ public static class LauncherTheme
     {
         theme = value?.Trim().ToLowerInvariant() switch
         {
-            "gold" or "dark" or "graphite" or "ink" => Default,
+            "gold" or "dark" or "graphite" or "ink" or "light" => Default,
             "aurora" => "Aurora",
             "nebula" => "Nebula",
-            "light" => "Light",
             _ => ""
         };
         return theme.Length > 0;

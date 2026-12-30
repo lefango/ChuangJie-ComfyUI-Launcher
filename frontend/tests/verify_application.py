@@ -571,7 +571,7 @@ def main():
             check('official publication time takes precedence',page.locator('#versionRows tr').filter(has_text='v0.46.0').locator('time').inner_text()=='2026-12-02 04:07:00')
             fallback=page.locator('#versionRows tr').filter(has_text='v0.45.0')
             check('missing publication time shows labeled Beijing commit time',fallback.locator('time').inner_text()=='2026-11-21 02:08:00' and '（Git 提交时间）' in fallback.inner_text())
-            for theme in ['gold','aurora','nebula','light']:
+            for theme in ['gold','aurora','nebula']:
                 page.evaluate('(theme)=>__emit({type:"snapshot",state:{theme}})',theme)
                 page.wait_for_timeout(180)
                 for route in ROUTES:
@@ -775,7 +775,7 @@ def main():
             before=page.evaluate('__sent.filter(x=>x.command==="settings.setValue"&&x.payload.name==="proxyAddress").length')
             field.press('Tab');page.wait_for_timeout(100)
             check('one explicit save',page.evaluate('__sent.filter(x=>x.command==="settings.setValue"&&x.payload.name==="proxyAddress").length')==before+1)
-            for old_theme in ['Graphite', 'Ink', 'dArK']:
+            for old_theme in ['Graphite', 'Ink', 'dArK', 'Light']:
                 page.evaluate('(theme)=>__emit({type:"snapshot",state:{theme}})', old_theme)
                 page.locator('#workspaceTheme').wait_for()
                 check(f'legacy {old_theme} maps to black and gold', page.locator('html').get_attribute('data-theme') == 'gold' and page.locator('#workspaceTheme').get_attribute('data-current-theme') == 'gold' and page.locator('#themeSelector').get_attribute('data-current-theme') == 'gold')
@@ -786,7 +786,7 @@ def main():
             theme_trigger.press('Enter')
             menu = page.get_by_role('menu')
             menu.wait_for()
-            check('expanded theme selector lists all four themes', menu.get_by_role('menuitemradio').count() == 4 and menu.locator('[data-theme-choice]').all_text_contents() == ['黑曜鎏金','极光冰境','绮紫星轨','云水青瓷'])
+            check('expanded theme selector lists all three themes', menu.get_by_role('menuitemradio').count() == 3 and menu.locator('[data-theme-choice]').all_text_contents() == ['黑曜鎏金','极光冰境','绮紫星轨'])
             page.keyboard.press('Escape')
             menu.wait_for(state='hidden')
             check('theme selector restores focus on Escape', theme_trigger.evaluate('node=>node===document.activeElement'))

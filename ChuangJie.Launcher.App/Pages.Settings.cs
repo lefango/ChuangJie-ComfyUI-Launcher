@@ -19,7 +19,7 @@ public sealed partial class MainWindow
         cancelUpdateButton=U.Button("取消更新",()=>updateDownload?.Cancel());
         RefreshUpdateButtons();
         stack.Children.Add(U.Card("启动器更新",$"当前版本 {AppVersion} · GitHub 正式发布",U.Stack(updateDetail,U.Row(checkUpdateButton,installUpdateButton,cancelUpdateButton))));
-        stack.Children.Add(U.Card("主题","切换启动器界面配色",U.Select([("Gold","黑曜鎏金"),("Aurora","极光冰境"),("Nebula","绮紫星轨"),("Light","云水青瓷")],LauncherTheme.TryParse(settings.Theme,out var theme)?theme:LauncherTheme.Default,x=>{settings.Theme=x;SetTheme(x);Save();},120)));
+        stack.Children.Add(U.Card("主题","切换启动器界面配色",U.Select([("Gold","黑曜鎏金"),("Aurora","极光冰境"),("Nebula","绮紫星轨")],LauncherTheme.TryParse(settings.Theme,out var theme)?theme:LauncherTheme.Default,x=>{settings.Theme=x;SetTheme(x);Save();},120)));
         stack.Children.Add(U.Card("启动后打开浏览器","服务就绪后打开 ComfyUI",U.Switch(settings.AutoOpenBrowser,x=>{settings.AutoOpenBrowser=x;Save();})));
         stack.Children.Add(U.Card("浏览器程序","留空使用系统默认浏览器",U.Input(settings.BrowserPath,x=>{settings.BrowserPath=x;Save();},380)));
         stack.Children.Add(U.Heading("网络设置"));

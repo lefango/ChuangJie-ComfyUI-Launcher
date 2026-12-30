@@ -7,7 +7,7 @@ namespace ChuangJie.Launcher.Tests;
 public static class CoreTests
 {
     public static IEnumerable<TestCase> Cases => [
-        new("core/four themes have stable identifiers, default and legacy aliases", ThemeConfiguration),
+        new("core/three themes have stable identifiers, default and legacy aliases", ThemeConfiguration),
         new("core/process arguments remain literal", ProcessArguments),
         new("core/python subprocess does not write bytecode", NoBytecode),
         new("core/pip install requests raw download progress", PipProgressArguments),
@@ -33,9 +33,7 @@ public static class CoreTests
         Test.Equal("Aurora",aurora);
         Test.True(LauncherTheme.TryParse("NEBULA",out var nebula));
         Test.Equal("Nebula",nebula);
-        Test.True(LauncherTheme.TryParse("Light",out var light));
-        Test.Equal("Light",light);
-        foreach(var legacy in new[] { "Dark", "graphite", "ink" })
+        foreach(var legacy in new[] { "Dark", "graphite", "ink", "Light" })
         {
             Test.True(LauncherTheme.TryParse(legacy,out var migrated),legacy);
             Test.Equal("Gold",migrated);

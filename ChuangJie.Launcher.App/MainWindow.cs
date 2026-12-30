@@ -228,7 +228,6 @@ public sealed partial class MainWindow : Window
         {
             "aurora"=>new[]{"#091522","#060e19","#0d1e2d","#122738","#203949","#ecfbff","#9cb5c8","#61e5dc"},
             "nebula"=>new[]{"#140f20","#0f0a19","#1c152c","#241c34","#382a50","#faf3ff","#c1b0d0","#d1afff"},
-            "light"=>new[]{"#f7fcfa","#edf4f1","#fcfffe","#f0f6f4","#d4e3df","#173736","#586f70","#13726c"},
             _=>new[]{"#080808","#000","#101010","#191919","#292929","#f7f5f1","#aaa9a6","#ebc781"}
         };
         var keys=new[]{"WindowBg","PanelBg","CardBg","InputBg","Line","Fg","Muted","Accent"};

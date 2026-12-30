@@ -2,7 +2,7 @@
 
 修改 UI 前按上级 `AGENTS.md` 与用户确认是否先预览。可交互的独立评审副本位于 [启动器完整交互网页预览](../../文档/界面编辑/2026-12-12-启动器完整交互网页预览/README.md)。
 
-启动台、页面导航、状态反馈、子菜单与内嵌画布均遵守黑曜鎏金、极光冰境、绮紫星轨、云水青瓷四套主题。黑曜鎏金是初次安装默认主题。主题标识与显示名由 src/bridge/contracts.ts 的 Theme、themeNames 和 normalizeTheme 维护，浏览器和原生窗口颜色分别由 src/studio.css 与 ChuangJie.Launcher.App/MainWindow.cs 的 SetTheme 同步。新页面按相同 CSS 变量绘制表面、文字、边框、强调色和选中反馈，继续支持减少动态效果。升级或新增页面时保持完整主题矩阵和首帧、设置持久化及旧石墨/墨蓝配置兼容验收。部署、页面和动效沿用当前正式 React、TypeScript、Vite、Tailwind CSS、shadcn/ui 与 Motion for React。图标由 Lucide 和本地创界品牌资源组成。
+启动台、页面导航、状态反馈、子菜单与内嵌画布均遵守黑曜鎏金、极光冰境、绮紫星轨三套主题。黑曜鎏金是初次安装默认主题。主题标识与显示名由 src/bridge/contracts.ts 的 Theme、themeNames 和 normalizeTheme 维护，浏览器和原生窗口颜色分别由 src/studio.css 与 ChuangJie.Launcher.App/MainWindow.cs 的 SetTheme 同步。新页面按相同 CSS 变量绘制表面、文字、边框、强调色和选中反馈，继续支持减少动态效果。升级或新增页面时保持完整主题矩阵和首帧、设置持久化及旧石墨/墨蓝/云水青瓷配置兼容验收。部署、页面和动效沿用当前正式 React、TypeScript、Vite、Tailwind CSS、shadcn/ui 与 Motion for React。图标由 Lucide 和本地创界品牌资源组成。
 
 ## 构建和验证
 

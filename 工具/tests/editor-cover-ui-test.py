@@ -30,7 +30,7 @@ def main():
         exe = sorted((Path(os.environ['LOCALAPPDATA'])/'ms-playwright').glob('chromium_headless_shell-*/chrome-headless-shell-win64/chrome-headless-shell.exe'))[-1]
         browser = pw.chromium.launch(headless=True, executable_path=str(exe))
         for mode in ('online', 'offline'):
-            for theme in ('light', 'dark'):
+            for theme in ('gold', 'aurora', 'nebula'):
                 context = browser.new_context(viewport={'width':1040, 'height':800})
                 fixture = FIXTURE.read_text(encoding='utf-8')
                 original = fixture.split("const png = '")[1].split("';")[0]

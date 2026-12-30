@@ -1,4 +1,4 @@
-param([string]$EvidenceRoot, [switch]$UseExistingDist, [switch]$SkipBuild, [switch]$Quick,
+param([string]$EvidenceRoot, [string]$BuiltRoot, [switch]$UseExistingDist, [switch]$SkipBuild, [switch]$Quick,
     [ValidateSet('light-1280','legacy-dark-1040','graphite-1280','ink-native-1040')][string[]]$CaseNames)
 $ErrorActionPreference = 'Stop'
 $sourceRoot = [IO.Path]::GetFullPath((Split-Path $PSScriptRoot -Parent))
@@ -16,7 +16,8 @@ while ($ancestor) {
 New-Item -ItemType Directory -Path $evidence -Force | Out-Null
 $app = Join-Path $evidence 'app'
 if ($SkipBuild) {
-    $built = Join-Path $sourceRoot '.runtime/bin/ChuangJie.Launcher.App/Release/net10.0-windows'
+    $built = if ($BuiltRoot) { [IO.Path]::GetFullPath($BuiltRoot) } else { Join-Path $sourceRoot '.runtime/bin/ChuangJie.Launcher.App/Release/net10.0-windows' }
+    if (!(Test-Path -LiteralPath $built -PathType Container)) { throw "隔离构建目录不存在：$built" }
     New-Item -ItemType Directory -Path $app | Out-Null
     Get-ChildItem -LiteralPath $built -Force | Copy-Item -Destination $app -Recurse -Force
 } else {
@@ -43,8 +44,8 @@ foreach ($case in $cases) {
     $pages = Join-Path $caseRoot 'pages'
     New-Item -ItemType Directory -Path $data,$pages -Force | Out-Null
     $config = Join-Path $data 'settings.json'
-    # An empty legacy JSON object also checks byte-exact preservation of a default config.
-    $initial = if ($case.Theme -eq 'Light') { '{}' } else { @{ Theme=$case.Theme } | ConvertTo-Json -Compress }
+    # Retired theme aliases must render as Gold on the first frame and keep their bytes untouched.
+    $initial = @{ Theme=$case.Theme } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText($config,$initial,[Text.UTF8Encoding]::new($false))
     $configHash = (Get-FileHash -LiteralPath $config -Algorithm SHA256).Hash
     $arguments = @('--render-check',('"'+$pages+'"'),'--data-root',('"'+$data+'"'),'--render-width',[string]$case.Width,'--render-height',[string]$case.Height)
@@ -65,9 +66,10 @@ foreach ($case in $cases) {
     $report = Get-Content -LiteralPath (Join-Path $pages 'react-host-check.json') -Raw | ConvertFrom-Json
     $pageRecords = @(Get-Content -LiteralPath (Join-Path $pages 'ui-check.json') -Raw | ConvertFrom-Json)
     $themeNames = @($pageRecords.theme | Sort-Object -Unique) -join ','
-    if (!$report.success -or $pageRecords.Count -ne 80 -or @($pageRecords.route | Sort-Object -Unique).Count -ne 20 -or $themeNames -ne 'aurora,gold,light,nebula') { throw "React 20页×4主题矩阵不完整：$caseRoot" }
+    if (!$report.success -or $pageRecords.Count -ne 60 -or @($pageRecords.route | Sort-Object -Unique).Count -ne 20 -or $themeNames -ne 'aurora,gold,nebula') { throw "React 20页×3主题矩阵不完整：$caseRoot" }
+    if ($case.Theme -eq 'Light' -and ($report.initialTheme -ne 'gold' -or $report.diagnostics.firstTheme -ne 'gold')) { throw "旧 Light 配置未在首帧映射为 Gold：$caseRoot" }
     if ((Get-FileHash -LiteralPath $config -Algorithm SHA256).Hash -ne $configHash) { throw "宿主检查未恢复原配置字节：$caseRoot" }
-    $results += [pscustomobject]@{ Case=$case.Name; InitialTheme=$case.Theme; Pages=$pageRecords.Count; ConfigSHA256=$configHash.ToLowerInvariant(); ConfigPreserved=$true; ElapsedSeconds=$watch.Elapsed.TotalSeconds; Evidence=$caseRoot }
+    $results += [pscustomobject]@{ Case=$case.Name; ConfiguredTheme=$case.Theme; InitialTheme=$report.initialTheme; FirstFrameTheme=$report.diagnostics.firstTheme; Pages=$pageRecords.Count; ConfigSHA256=$configHash.ToLowerInvariant(); ConfigPreserved=$true; ElapsedSeconds=$watch.Elapsed.TotalSeconds; Evidence=$caseRoot }
     Write-Output "PASS $($case.Name)：$($pageRecords.Count) 页面/主题组合，配置字节恢复，透明非激活 WPF/WebView2"
 }
 $results | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $evidence 'react-host-summary.json') -Encoding utf8

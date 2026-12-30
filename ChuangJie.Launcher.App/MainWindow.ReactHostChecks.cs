@@ -13,7 +13,7 @@ namespace ChuangJie.Launcher.App;
 public sealed partial class MainWindow
 {
     private static readonly string[] ReactTestRoutes=["canvas","home","versions","plugins","python","torch","git","materials","material-output","models","model-clip","model-vae","model-lora","agents","settings","ai","advanced","environment","patches","console"];
-    private static readonly string[] ReactTestThemes=["gold","aurora","nebula","light"];
+    private static readonly string[] ReactTestThemes=["gold","aurora","nebula"];
     private readonly List<object> reactChecks=[];
     private Uri? canvasPermissionTestAddress;
     // Installed before navigation, including errors raised before the React entry point runs.
@@ -117,7 +117,7 @@ public sealed partial class MainWindow
                 await ReactNavigateAsync("settings");
                 await ReactCheckAsync("主题菜单默认收起", "document.querySelector('#themeSelector')?.getAttribute('aria-expanded')==='false' && !document.querySelector('[data-theme-choice]')");
                 await webView.ExecuteScriptAsync("document.querySelector('#themeSelector').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))");
-                await WaitForUiAsync($"document.querySelector('[data-theme-choice={theme}]')!==null && document.querySelectorAll('[data-theme-choice]').length===4");
+                await WaitForUiAsync($"document.querySelector('[data-theme-choice={theme}]')!==null && document.querySelectorAll('[data-theme-choice]').length===3");
                 await webView.ExecuteScriptAsync($"document.querySelector('[data-theme-choice={theme}]').click()");
                 await WaitForUiAsync($"document.documentElement.dataset.theme==='{theme}' && document.querySelector('#themeSelector')?.dataset.currentTheme==='{theme}' && !document.querySelector('[data-theme-choice]')");
                 await WaitReactConfigAsync(s=>LauncherTheme.UiName(s.Theme)==theme,"主题保存 "+theme);
@@ -273,7 +273,7 @@ public sealed partial class MainWindow
         // Read back an independently loaded configuration, rather than trusting a DOM-only theme change.
         var disk=await store.LoadAsync();
         if(disk.BrowserPath!=marker)throw new InvalidOperationException("配置反序列化回读不一致。");
-        foreach(var oldTheme in new[]{"dArK","Graphite","Ink"})
+        foreach(var oldTheme in new[]{"dArK","Graphite","Ink","Light"})
         {
             await webView.ExecuteScriptAsync($"window.launcherUi.setTheme({JsonSerializer.Serialize(oldTheme)})");
             await ReactCheckAsync("前端兼容旧主题 "+oldTheme, "document.documentElement.dataset.theme==='gold'");
@@ -284,8 +284,13 @@ public sealed partial class MainWindow
             throw new InvalidOperationException("旧主题/新默认主题兼容失败。");
         var previous=settings.Theme;
         SetUiTheme("dArK");await WaitReactConfigAsync(s=>s.Theme=="Gold","旧深色主题升级到黑曜鎏金");
+        var lightRejected=false;
+        try{await DispatchUiCommandAsync("settings.setTheme",JsonSerializer.SerializeToElement(new{theme="Light"}));}
+        catch(ArgumentException){lightRejected=true;}
+        if(!lightRejected)throw new InvalidOperationException("主动选择已下线 Light 主题未被拒绝。");
+        reactChecks.Add(new{name="主动选择已下线 Light 主题被拒绝",passed=true});
         LauncherTheme.TryParse(previous,out var normalizedPrevious);
-        SetUiTheme(previous);await WaitReactConfigAsync(s=>s.Theme==normalizedPrevious,"恢复主题设置");
+        SetUiTheme(normalizedPrevious);await WaitReactConfigAsync(s=>s.Theme==normalizedPrevious,"恢复主题设置");
         await CheckReactSettingAcknowledgementsAsync();
     }
 
@@ -389,7 +394,10 @@ public sealed partial class MainWindow
             await ReactNavigateAsync("canvas");
             PostUi(new { type = "canvas.select", tab = "comfy" });
             await WaitForUiAsync("document.querySelector('#comfyCanvas')?.src==="+JsonSerializer.Serialize(address));
-            for(var attempt=0;attempt<100&&responseStatus<400&&(!canvasReady||permissionProbeStatus==0);attempt++)await Task.Delay(100);
+            var fixtureWatch=Stopwatch.StartNew();
+            while(fixtureWatch.Elapsed<TimeSpan.FromSeconds(15)
+                && (responseStatus==0||!canvasReady||permissionProbeStatus==0||!fixtureRequests.Any(item=>item=="/permission-check.css")))
+                await Task.Delay(50);
             if(responseStatus!=200||responseUrl!=address)
                 throw new InvalidOperationException($"WebView2 ComfyUI iframe 未成功返回 HTTP 200：status={responseStatus}, url={responseUrl}, fixture={string.Join(',',fixtureRequests)}, serverErrors={string.Join('|',fixtureServerErrors)}。");
             if(permissionProbeStatus!=200||loopbackPermissionDenied>0)
@@ -710,7 +718,8 @@ public sealed partial class MainWindow
     {
         settings.Theme=originalTheme;SetTheme(originalTheme);await store.SaveAsync(settings);await ReactPaintAsync();
         var initial=LauncherTheme.UiName(originalTheme);
-        await webView.ExecuteScriptAsync("localStorage.setItem('chuangjie-launcher-theme','"+(initial=="light"?"dark":"light")+"')");
+        var storedTheme=initial=="gold"?"nebula":"gold";
+        await webView.ExecuteScriptAsync("localStorage.setItem('chuangjie-launcher-theme',"+JsonSerializer.Serialize(storedTheme)+")");
         var loaded=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         void Completed(object? sender,CoreWebView2NavigationCompletedEventArgs e)
         {if(e.IsSuccess)loaded.TrySetResult(true);else loaded.TrySetException(new IOException("重载失败："+e.WebErrorStatus));}

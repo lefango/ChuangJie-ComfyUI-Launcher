@@ -36,7 +36,7 @@ def detected():
 
 def snapshot(profile="a", pages=None, **changes):
     state = dict(currentProfileId=profile, environment=dict(id=profile, comfyPath=f"D:/{profile}/ComfyUI", pythonPath=f"D:/isolated/{profile}/Scripts/python.exe"),
-                 profiles=[dict(id=x, name=x) for x in ("a", "b")], theme="light", appVersion="test",
+                 profiles=[dict(id=x, name=x) for x in ("a", "b")], theme="gold", appVersion="test",
                  running=False, taskBusy=False, launchState="Stopped", canRollbackComponents=True,
                  versions=[], plugins=[], packages=[], logs=[],
                  componentPages=pages if pages is not None else {})
@@ -313,7 +313,7 @@ class ComponentUI(unittest.TestCase):
         text = self.text("#page-torch")
         for value in ("2.6.0+cu124", "0.21.0+cu124", "12.4", "12.6", "570.0", "Toolkit", "驱动"):
             self.assertIn(value, text)
-        for theme in ("light", "dark"):
+        for theme in ("gold", "aurora", "nebula"):
             self.page.evaluate("theme=>launcherUi.setTheme(theme)", theme)
             for width, height in ((1280, 900), (800, 600), (480, 720)):
                 self.page.set_viewport_size(dict(width=width, height=height))
@@ -416,7 +416,7 @@ class ComponentUI(unittest.TestCase):
         text = self.text("#page-advanced")
         for value in ("GPU", "自动准备", "woct0rdho", "triton-windows", "不是官方上游", "独立组件目录", "不替换 PyTorch"):
             self.assertIn(value, text)
-        for theme in ("light", "dark"):
+        for theme in ("gold", "aurora", "nebula"):
             self.page.evaluate("theme=>launcherUi.setTheme(theme)", theme)
             for width, height in ((1280,900),(800,600),(480,720)):
                 self.page.set_viewport_size(dict(width=width,height=height))

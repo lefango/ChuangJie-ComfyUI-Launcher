@@ -59,7 +59,7 @@ public sealed partial class MainWindow
                 "window.launcherInitialTheme="+JsonSerializer.Serialize(LauncherTheme.UiName(settings.Theme))+";"+
                 "(()=>{const apply=()=>{if(!document.documentElement)return;"+
                 "document.documentElement.dataset.theme=window.launcherInitialTheme;"+
-                "document.documentElement.classList.toggle('dark',window.launcherInitialTheme!=='light');return true;};"+
+                "document.documentElement.classList.add('dark');return true;};"+
                 "if(!apply()){const observer=new MutationObserver(()=>{if(apply())observer.disconnect();});"+
                 "observer.observe(document,{childList:true,subtree:true});}})();");
             if(testing)await core.AddScriptToExecuteOnDocumentCreatedAsync(ReactHostDiagnosticsScript);
@@ -297,7 +297,6 @@ public sealed partial class MainWindow
             return;
         }
         await WriteWindowFrameEvidenceAsync(directory);
-        var lightDirectory=Path.Combine(directory,"light");Directory.CreateDirectory(lightDirectory);
         var records=new List<object>();
         await CheckLauncherUpdateUiAsync();
         await CheckPluginCacheUiAsync();
@@ -352,11 +351,6 @@ public sealed partial class MainWindow
             records.Add(new{Route=route,Text=root.GetProperty("text").GetString(),Width=root.GetProperty("width").GetInt32(),Height=root.GetProperty("height").GetInt32(),Animation=root.GetProperty("animation").GetString()});
             await using var png=File.Create(Path.Combine(directory,route+".png"));
             await webView.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,png);
-            _=await webView.ExecuteScriptAsync("window.launcherUi.setTheme('light')");
-            await Task.Delay(50);
-            await using var lightPng=File.Create(Path.Combine(lightDirectory,route+".png"));
-            await webView.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,lightPng);
-            _=await webView.ExecuteScriptAsync("window.launcherUi.setTheme("+JsonSerializer.Serialize(LauncherTheme.UiName(settings.Theme))+")");
         }
         await webView.CoreWebView2.CallDevToolsProtocolMethodAsync("Emulation.setEmulatedMedia","{\"features\":[{\"name\":\"prefers-reduced-motion\",\"value\":\"reduce\"}]}");
         var reduced=await webView.ExecuteScriptAsync("parseFloat(getComputedStyle(document.querySelector('.page.active')).animationDuration)<0.001");

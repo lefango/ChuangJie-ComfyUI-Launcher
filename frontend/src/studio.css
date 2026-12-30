@@ -59,28 +59,6 @@
   --accent-soft: #35254e;
   --scenery: url(/scenery/nebula.webp);
 }
-:root[data-theme="light"] {
-  color-scheme: light;
-  --window: #f7fcfa;
-  --background: #edf4f1;
-  --surface: #fcfffe;
-  --field: #f0f6f4;
-  --ink: #173736;
-  --muted: #586f70;
-  --line: #d4e3df;
-  --hover: #e2eeeb;
-  --accent: #13726c;
-  --highlight: #30948a;
-  --shade: #12545c;
-  --on-accent: #fff;
-  --accent-soft: #d7eeea;
-  --success: #0b7d55;
-  --danger: #b43248;
-  --overlay: #172c3859;
-  --shadow: 0 3px 12px #193d3805;
-  --dialog-shadow: 0 15px 65px #16322f33;
-  --scenery: url(/scenery/light.webp);
-}
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background-clip: padding-box; border: 2px solid transparent; }
@@ -124,7 +102,6 @@
 
 [data-theme="aurora"] :is(.brand img,.agents-emblem) { filter: hue-rotate(121deg); }
 [data-theme="nebula"] :is(.brand img,.agents-emblem) { filter: hue-rotate(224deg); }
-[data-theme="light"] :is(.brand img,.agents-emblem) { filter: hue-rotate(128deg) saturate(1.4) brightness(.55); }
 .brand strong { display: block; font-size: 23px; font-weight: 700; letter-spacing: .13em; line-height: 1.3; }
 .brand small { display: block; margin-top: 1px; color: var(--muted); font-size: 11.5px; letter-spacing: .03em; }
 .rail nav { display: flex; flex-direction: column; flex: 1; overflow-x: hidden; overflow-y: auto; scrollbar-width: thin; gap: 6px; padding: 6px 13px; }

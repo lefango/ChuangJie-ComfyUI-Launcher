@@ -120,6 +120,8 @@ public sealed partial class MainWindow
     private void SetUiTheme(string theme)
     {
         if(!LauncherTheme.TryParse(theme,out var parsed))throw new ArgumentException("主题选项无效。");
+        if(string.Equals(theme?.Trim(),"light",StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("主题选项无效。");
         settings.Theme=parsed;SetTheme(settings.Theme);Save();PostUiSnapshot();
     }
 

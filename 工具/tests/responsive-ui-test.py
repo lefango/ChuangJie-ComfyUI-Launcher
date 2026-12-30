@@ -41,7 +41,7 @@ def main():
             page.goto(UI.as_uri()+'/index.html')
             page.wait_for_function('!!window.launcherUi')
             page.emulate_media(reduced_motion='reduce')
-            for theme in ('light','dark'):
+            for theme in ('gold','aurora','nebula'):
                 page.evaluate('(t)=>launcherUi.setTheme(t)',theme)
                 for width,height in ((390,844),(720,800),(1040,800),(1440,900),(1920,1080),(3840,2160),(1040,800)):
                     page.set_viewport_size({'width':width,'height':height})
