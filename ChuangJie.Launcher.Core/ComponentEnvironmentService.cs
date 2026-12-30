@@ -11,6 +11,10 @@ namespace ChuangJie.Launcher.Core;
 /// <summary>Prepares an independently verified candidate. The caller owns active-profile commit and running-task guards.</summary>
 public sealed class ComponentEnvironmentService(IProcessRunner runner,string installationRoot,HttpClient? client=null)
 {
+    private readonly bool nativeDownloads;
+
+    public ComponentEnvironmentService(IProcessRunner runner,string installationRoot,HttpClient? client,bool nativeDownloads) : this(runner,installationRoot,client)=>this.nativeDownloads=nativeDownloads;
+
     private static readonly string[] TorchNames=["torch","torchvision","torchaudio"];
     private static readonly Regex PackageSpec=new(@"\A(?<name>[A-Za-z0-9][A-Za-z0-9_.-]*)(?:==(?<version>[A-Za-z0-9][A-Za-z0-9.!+_-]*))?\z",RegexOptions.CultureInvariant);
     private static readonly Regex TorchPin=new(@"\A(torch|torchvision|torchaudio)==([A-Za-z0-9][A-Za-z0-9.!+_-]*)\z",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
@@ -381,7 +385,7 @@ public sealed class ComponentEnvironmentService(IProcessRunner runner,string ins
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
-            await new DownloadService(client,network:network).DownloadAsync(new Uri(option.DownloadUrl!),archive,progress,option.Sha256,timeout.Token);
+            await new DownloadService(client,nativeDownloads,network:network).DownloadAsync(new Uri(option.DownloadUrl!),archive,progress,option.Sha256,timeout.Token);
             if(option.Sha512!=null&&!string.Equals(await Hash(archive,true,timeout.Token),Sha512Hex(option.Sha512),StringComparison.Ordinal))throw new InvalidDataException("SHA-512 校验失败");
         }
         catch(OperationCanceledException)when(!ct.IsCancellationRequested){throw new TimeoutException("组件下载超时，原工具未修改");}

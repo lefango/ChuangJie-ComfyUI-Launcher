@@ -23,6 +23,10 @@ public record SageAttentionState
 /// <summary>Installs only verified Sage/Triton wheels in a side-by-side overlay. Never mutates the selected venv.</summary>
 public sealed class SageAttentionService(IProcessRunner runner,string root,HttpClient? client=null)
 {
+    private readonly bool nativeDownloads;
+
+    public SageAttentionService(IProcessRunner runner,string root,HttpClient? client,bool nativeDownloads) : this(runner,root,client)=>this.nativeDownloads=nativeDownloads;
+
     private readonly string installationRoot=Path.GetFullPath(root);
     private static readonly JsonSerializerOptions JsonOptions=new(){PropertyNameCaseInsensitive=true};
     private sealed record Identity(string PythonPath,string RealPythonPath,string Prefix,string PythonTag,string Platform,string TorchVersion,string CudaRuntime,string[] Caps);
@@ -157,7 +161,7 @@ public sealed class SageAttentionService(IProcessRunner runner,string root,HttpC
                 deadline.Token.ThrowIfCancellationRequested();var destination=Path.Combine(downloads,wheel.Name);
                 deadline.CancelAfter(Timeout.InfiniteTimeSpan);
                 log?.Invoke("下载并校验 "+wheel.Name);
-                await new DownloadService(client,network:n).DownloadAsync(new Uri(wheel.Url),destination,progress,wheel.Sha256,ct);localWheels.Add(destination);
+                await new DownloadService(client,nativeDownloads,network:n).DownloadAsync(new Uri(wheel.Url),destination,progress,wheel.Sha256,ct);localWheels.Add(destination);
             }
             deadline.CancelAfter(TimeSpan.FromMinutes(20));
             var args=new List<string>{"-m","pip","install","--disable-pip-version-check","--no-input","--no-deps","--no-index","--no-compile","--target",overlay};args.AddRange(localWheels);

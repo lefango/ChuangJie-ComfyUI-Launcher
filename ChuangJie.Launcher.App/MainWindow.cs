@@ -120,7 +120,7 @@ public sealed partial class MainWindow : Window
             {
                 var root=LauncherPaths.InstallationRootFromData(dataRoot);
                 using var http=UpdateClient();
-                var profile=await new EnvironmentBootstrapper(runner,http).InstallFirstAsync(root,settings.Network,AppendLog,ct,
+                var profile=await new EnvironmentBootstrapper(runner,http,nativeDownloads:true).InstallFirstAsync(root,settings.Network,AppendLog,ct,
                     item=>ReportDependencyProgress(item));
                 settings.Profiles.Add(profile);settings.ActiveProfileId=profile.Id;
                 await store.SaveAsync(settings,ct);

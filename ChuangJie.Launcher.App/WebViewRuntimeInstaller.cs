@@ -32,13 +32,9 @@ internal static class WebViewRuntimeInstaller
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(bootstrapper)!);
                 progress.Report(new("Microsoft Edge WebView2 Runtime","下载 Microsoft 官方安装引导程序","正在连接 Microsoft 下载服务",null));
-                using var handler=new HttpClientHandler();
-                if(!string.IsNullOrWhiteSpace(network.ProxyAddress))
-                {handler.Proxy=new WebProxy(network.ProxyAddress);handler.UseProxy=true;}
-                using var http=new HttpClient(handler){Timeout=Timeout.InfiniteTimeSpan};
                 var byteProgress=new Progress<DownloadProgress>(p=>progress.Report(new(
                     "Microsoft Edge WebView2 Runtime","下载 Microsoft 官方安装引导程序",$"{p.Received/1048576d:F1} MB",EnvironmentBootstrapper.DownloadPercent(p))));
-                await new DownloadService(http).DownloadAsync(BootstrapperUri,bootstrapper,byteProgress,ct:ct);
+                await new DownloadService(network:network).DownloadAsync(BootstrapperUri,bootstrapper,byteProgress,ct:ct);
                 downloaded=true;
             }
         }

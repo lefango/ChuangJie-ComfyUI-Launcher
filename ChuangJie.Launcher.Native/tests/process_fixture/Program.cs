@@ -52,12 +52,19 @@ switch (args[0])
         return 64;
 }
 
+static async Task PublishPidAsync(string path)
+{
+    var temporary = path + "." + Environment.ProcessId + ".tmp";
+    await File.WriteAllTextAsync(temporary, Environment.ProcessId.ToString());
+    File.Move(temporary, path, overwrite: true);
+}
+
 static async Task<int> HoldAsync(string[] arguments)
 {
     var pidFile = arguments.ElementAtOrDefault(0);
     if (!string.IsNullOrWhiteSpace(pidFile))
     {
-        await File.WriteAllTextAsync(pidFile, Environment.ProcessId.ToString());
+        await PublishPidAsync(pidFile);
     }
 
     if (arguments.Contains("--spawn-child", StringComparer.Ordinal))
@@ -84,7 +91,7 @@ static async Task<int> SlowEmitAsync(string[] arguments)
     var pidFile = arguments.ElementAtOrDefault(0);
     if (!string.IsNullOrWhiteSpace(pidFile))
     {
-        await File.WriteAllTextAsync(pidFile, Environment.ProcessId.ToString());
+        await PublishPidAsync(pidFile);
     }
 
     var childPidFile = arguments.ElementAtOrDefault(1);
@@ -135,7 +142,7 @@ static async Task<int> ServeAsync(string[] arguments)
     var childPidFile = arguments.ElementAtOrDefault(4);
     if (!string.IsNullOrWhiteSpace(parentPidFile))
     {
-        await File.WriteAllTextAsync(parentPidFile, Environment.ProcessId.ToString());
+        await PublishPidAsync(parentPidFile);
     }
 
     if (!string.IsNullOrWhiteSpace(childPidFile) && !await StartChildAsync(childPidFile))
