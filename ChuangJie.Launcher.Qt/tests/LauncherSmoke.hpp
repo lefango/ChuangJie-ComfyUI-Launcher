@@ -15,8 +15,12 @@ public:
 private slots:
     void testCommandAndEventBoundaries();
     void testFailureRetryStopAndNavigation();
+    void testMaterialImagePreparationAndDrop();
     void testShutdownFromFailedState();
     void testCloseWhileStarting();
+    void testQmlObjectStatePersistence();
+    void testNativeLegacyLightThemeFallback();
+    void testNativeFixtureTailLogsAndRelease();
 
 private:
     QObject* m_root;

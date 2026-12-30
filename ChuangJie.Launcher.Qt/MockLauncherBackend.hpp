@@ -26,12 +26,19 @@ private:
     void setProgress(int percent, const QString& detail);
     void appendLog(const QString& level, const QString& message);
     void emitEvent(QVariantMap event);
+    void rejectUnsupported(const QString& command, const QVariantMap& payload);
+    void editSetting(const QVariantMap& payload);
+    void editEnvironment(const QString& command, const QVariantMap& payload);
+    void publishDeviceStatus();
+    void publishEnvironmentCheck();
+    [[nodiscard]] qsizetype profileIndex(const QString& profileId) const;
 
     QString m_launchState = QStringLiteral("Stopped");
     QString m_status = QStringLiteral("模拟后端已就绪");
     QString m_theme = QStringLiteral("gold");
     QString m_profileId = QStringLiteral("mock-profile");
-    QString m_environmentName = QStringLiteral("模拟环境");
+    QVariantList m_profiles;
+    QVariantMap m_settings;
     QStringList m_logs;
     QVariantMap m_progress;
     quint64 m_generation = 0;

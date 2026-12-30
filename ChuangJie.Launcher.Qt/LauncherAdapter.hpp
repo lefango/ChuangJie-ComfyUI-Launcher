@@ -1,6 +1,7 @@
-﻿#pragma once
+#pragma once
 
 #include "LauncherBackend.hpp"
+#include "LauncherMediaBridge.hpp"
 
 #include <QAbstractListModel>
 #include <QVariantList>
@@ -27,6 +28,8 @@ private:
     QStringList m_lines;
 };
 
+class LauncherLocalStore;
+
 class LauncherAdapter final : public QObject
 {
     Q_OBJECT
@@ -51,9 +54,12 @@ class LauncherAdapter final : public QObject
     Q_PROPERTY(bool shutdownComplete READ shutdownComplete NOTIFY shutdownCompleteChanged)
     Q_PROPERTY(QVariantMap snapshot READ snapshot NOTIFY snapshotChanged)
     Q_PROPERTY(QString backendLabel READ backendLabel CONSTANT)
+    Q_PROPERTY(QObject* localStore READ localStore CONSTANT)
+    Q_PROPERTY(LauncherMediaBridge* mediaBridge READ mediaBridge CONSTANT)
 
 public:
-    explicit LauncherAdapter(LauncherBackend& backend, QObject* parent = nullptr);
+    explicit LauncherAdapter(LauncherBackend& backend, LauncherLocalStore* localStore = nullptr,
+                             LauncherMediaBridge* mediaBridge = nullptr, QObject* parent = nullptr);
 
     [[nodiscard]] QString launchState() const;
     [[nodiscard]] QString status() const;
@@ -73,6 +79,8 @@ public:
     [[nodiscard]] bool shutdownComplete() const noexcept;
     [[nodiscard]] QVariantMap snapshot() const;
     [[nodiscard]] QString backendLabel() const;
+    [[nodiscard]] QObject* localStore() const;
+    [[nodiscard]] LauncherMediaBridge* mediaBridge() const;
 
     void initialize();
     Q_INVOKABLE bool sendCommand(const QString& command, const QVariantMap& payload = {});
@@ -99,9 +107,12 @@ signals:
     void shutdownCompleteChanged();
     void snapshotChanged();
     void eventReceived(const QVariantMap& event);
+    void windowActionRequested(const QString& action);
 
 private:
-    void showToast(const QString& message, bool isError = true);
+    void showToast(const QString& message, bool isError = true, const QString& code = {});
+    [[nodiscard]] bool validateCommandPayload(const QString& command, const QVariantMap& payload);
+    [[nodiscard]] bool validateFileCommandPayload(const QString& command, const QVariantMap& payload);
     void applyRuntimeState(const QVariantMap& state);
     void applySnapshot(const QVariantMap& state);
     void applyStatus(const QVariantMap& event);
@@ -111,6 +122,8 @@ private:
     [[nodiscard]] bool onBackendThread() const noexcept;
 
     LauncherBackend& m_backend;
+    LauncherLocalStore* m_localStore = nullptr;
+    LauncherMediaBridge* m_mediaBridge = nullptr;
     LauncherLogModel m_logs;
     QVariantMap m_snapshot;
     QString m_launchState = QStringLiteral("Stopped");

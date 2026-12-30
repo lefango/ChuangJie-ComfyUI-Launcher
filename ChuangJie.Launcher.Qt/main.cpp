@@ -1,4 +1,6 @@
 #include "LauncherAdapter.hpp"
+#include "LauncherLocalStore.hpp"
+#include "LauncherMediaBridge.hpp"
 #include "MockLauncherBackend.hpp"
 #include "NativeLauncherBackend.hpp"
 #if defined(CHUANGJIE_LAUNCHER_QT_ENABLE_SMOKE)
@@ -8,12 +10,13 @@
 
 #include <QByteArray>
 #include <QGuiApplication>
+#include <QIcon>
 #include <QQmlApplicationEngine>
-#include <QQmlContext>
+#include <QQuickStyle>
 #include <QQuickWindow>
 #include <QDir>
 #include <QFileInfo>
-#include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QUrl>
 #if defined(CHUANGJIE_LAUNCHER_QT_ENABLE_SMOKE)
 #include <QTest>
@@ -46,7 +49,14 @@ int runSmoke(LauncherAdapter& adapter, MockLauncherBackend& backend, QObject* ro
     arguments.reserve(argc);
     for (int index = 0; index < argc; ++index) {
         const QString argument = QString::fromLocal8Bit(argv[index]);
-        if (argument == QStringLiteral("--smoke") || argument == QStringLiteral("--demo-failure"))
+        if (argument == QStringLiteral("--smoke") || argument == QStringLiteral("--demo-failure")
+            || argument == QStringLiteral("--mock"))
+            continue;
+        if (argument == QStringLiteral("--data-root")) {
+            if (index + 1 < argc) ++index;
+            continue;
+        }
+        if (argument.startsWith(QStringLiteral("--data-root=")))
             continue;
         arguments.append(QByteArray(argv[index]));
     }
@@ -70,19 +80,49 @@ int main(int argc, char* argv[])
     }
     QCoreApplication::setOrganizationName(QStringLiteral("ChuangJie"));
     QCoreApplication::setApplicationName(QStringLiteral("ComfyUI Launcher"));
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
     QGuiApplication app(argc, argv);
     const QStringList arguments = app.arguments();
     const bool smokeMode = arguments.contains(QStringLiteral("--smoke"));
     const bool demoFailure = arguments.contains(QStringLiteral("--demo-failure"));
+    const bool renderCheck = arguments.contains(QStringLiteral("--render-check"))
+        || arguments.indexOf(QStringLiteral("--render-check=")) >= 0;
     const bool mockMode = arguments.contains(QStringLiteral("--mock")) || smokeMode || demoFailure;
-    QString dataRoot = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-    const qsizetype dataRootIndex = arguments.indexOf(QStringLiteral("--data-root"));
-    if (dataRootIndex >= 0 && dataRootIndex + 1 < arguments.size())
-        dataRoot = QDir::cleanPath(QFileInfo(arguments.at(dataRootIndex + 1)).absoluteFilePath());
-    if (dataRoot.isEmpty()) {
-        qCritical() << "Could not determine the launcher data directory";
-        return 2;
+    QString dataRoot;
+    for (qsizetype index = 1; index < arguments.size(); ++index) {
+        const QString argument = arguments.at(index);
+        if (argument == QStringLiteral("--data-root")) {
+            if (index + 1 >= arguments.size()
+                || arguments.at(index + 1).trimmed().isEmpty()
+                || arguments.at(index + 1).startsWith(QStringLiteral("--"))) {
+                qCritical() << "--data-root requires a non-empty directory argument";
+                return 2;
+            }
+            dataRoot = arguments.at(index + 1);
+            ++index;
+        } else if (argument.startsWith(QStringLiteral("--data-root="))) {
+            dataRoot = argument.mid(QStringLiteral("--data-root=").size());
+            if (dataRoot.trimmed().isEmpty()) {
+                qCritical() << "--data-root requires a non-empty directory argument";
+                return 2;
+            }
+        }
     }
+    std::unique_ptr<QTemporaryDir> temporaryDataRoot;
+    if (dataRoot.isEmpty()) {
+        if (smokeMode || renderCheck) {
+            temporaryDataRoot = std::make_unique<QTemporaryDir>(
+                QDir::tempPath() + QStringLiteral("/ChuangJieLauncher-XXXXXX"));
+            if (!temporaryDataRoot->isValid()) {
+                qCritical() << "Could not create an isolated smoke data directory";
+                return 2;
+            }
+            dataRoot = temporaryDataRoot->path();
+        } else {
+            dataRoot = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("data"));
+        }
+    }
+    dataRoot = QDir::cleanPath(QFileInfo(dataRoot).absoluteFilePath());
 
     std::unique_ptr<LauncherBackend> backend;
     NativeLauncherBackend* nativeBackend = nullptr;
@@ -93,13 +133,15 @@ int main(int argc, char* argv[])
         nativeBackend = productionBackend.get();
         backend = std::move(productionBackend);
     }
-    LauncherAdapter adapter(*backend);
+    LauncherLocalStore localStore(dataRoot);
+    LauncherMediaBridge mediaBridge(dataRoot);
+    LauncherAdapter adapter(*backend, &localStore, &mediaBridge);
     CanvasHost canvasHost(QUrl(QStringLiteral("http://127.0.0.1:8188/")),
                           QDir(dataRoot).filePath(QStringLiteral("webview2")), false);
     QQmlApplicationEngine engine;
-    engine.rootContext()->setContextProperty(QStringLiteral("canvasHost"), &canvasHost);
     engine.setInitialProperties({
         {QStringLiteral("adapter"), QVariant::fromValue(&adapter)},
+        {QStringLiteral("canvasHostObject"), QVariant::fromValue<QObject*>(mockMode ? nullptr : &canvasHost)},
     });
     engine.loadFromModule(kModuleUri, "Main");
 
@@ -109,29 +151,50 @@ int main(int argc, char* argv[])
     }
 
     QObject* root = engine.rootObjects().constFirst();
-    if (qobject_cast<QQuickWindow*>(root) == nullptr) {
-        qCritical() << "QML root object is not a Qt Quick window";
+    auto* window = qobject_cast<QQuickWindow*>(root);
+    if (window == nullptr) {
+        qCritical() << "QML root object is not a Qt Quick window:" << root->metaObject()->className();
         return 2;
     }
+    const QIcon launcherIcon(QStringLiteral("qrc:/qt/qml/ChuangJie/Launcher/launcher.png"));
+    if (!launcherIcon.isNull()) window->setIcon(launcherIcon);
+    QObject::connect(&adapter, &LauncherAdapter::windowActionRequested, window,
+        [window](const QString& action) {
+            if (action == QStringLiteral("minimize")) window->showMinimized();
+            else if (action == QStringLiteral("maximize"))
+                window->visibility() == QWindow::Maximized
+                    ? window->showNormal()
+                    : window->showMaximized();
+            else if (action == QStringLiteral("drag")) window->startSystemMove();
+        });
 
     adapter.initialize();
     QObject::connect(&adapter, &LauncherAdapter::eventReceived, &canvasHost,
-        [nativeBackend, &canvasHost](const QVariantMap& event) {
+        [nativeBackend, &canvasHost, lastAddress = QString(), canvasRunning = false]
+        (const QVariantMap& event) mutable {
             if (nativeBackend == nullptr) return;
             const QString type = event.value(QStringLiteral("type")).toString();
             if (type == QStringLiteral("snapshot")) {
                 const QVariantMap state = event.value(QStringLiteral("state")).toMap();
-                if (!state.value(QStringLiteral("running")).toBool()) canvasHost.setRunning(false);
+                if (!state.value(QStringLiteral("running")).toBool()) {
+                    canvasHost.setRunning(false);
+                    canvasRunning = false;
+                }
                 return;
             }
             if (type != QStringLiteral("status")) return;
             const bool running = event.value(QStringLiteral("running")).toBool();
             const QString address = event.value(QStringLiteral("comfyAddress")).toString();
-            if (running && nativeBackend->canvasDestination() && !address.isEmpty()) {
+            if (!running) {
+                if (canvasRunning)
+                    canvasHost.setRunning(false);
+                canvasRunning = false;
+                lastAddress.clear();
+            } else if (!address.isEmpty() && (!canvasRunning || address != lastAddress)) {
                 canvasHost.setAddress(address);
                 canvasHost.setRunning(true);
-            } else {
-                canvasHost.setRunning(false);
+                canvasRunning = true;
+                lastAddress = address;
             }
         });
     if (smokeMode) {

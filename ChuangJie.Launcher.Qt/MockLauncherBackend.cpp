@@ -1,12 +1,40 @@
 ﻿#include "MockLauncherBackend.hpp"
 
 #include <QTimer>
+#include <QUuid>
 
 #include <utility>
+
+namespace {
+
+QVariantMap defaultLaunch()
+{
+    return {{QStringLiteral("host"), QStringLiteral("127.0.0.1")},
+            {QStringLiteral("port"), 8188}};
+}
+
+QVariantMap mockProfile(const QString& id, const QString& name)
+{
+    return {{QStringLiteral("id"), id},
+            {QStringLiteral("name"), name},
+            {QStringLiteral("rootPath"), QString{}},
+            {QStringLiteral("comfyPath"), QString{}},
+            {QStringLiteral("pythonPath"), QString{}},
+            {QStringLiteral("gitPath"), QStringLiteral("git")},
+            {QStringLiteral("launch"), defaultLaunch()}};
+}
+
+} // namespace
 
 MockLauncherBackend::MockLauncherBackend(bool failFirstStart, QObject* parent)
     : LauncherBackend(parent), m_failNextStart(failFirstStart)
 {
+    m_profiles = {mockProfile(m_profileId, QStringLiteral("模拟环境")),
+                  mockProfile(QStringLiteral("mock-alternate"), QStringLiteral("备用模拟环境"))};
+    m_settings = {{QStringLiteral("launchDestination"), QStringLiteral("canvas")},
+                  {QStringLiteral("autoOpenBrowser"), false},
+                  {QStringLiteral("autoUpdatePlugins"), true},
+                  {QStringLiteral("network"), QVariantMap{}}};
     appendLog(QStringLiteral("INFO"), QStringLiteral("模拟后端已就绪。"));
 }
 
@@ -14,16 +42,10 @@ QString MockLauncherBackend::label() const { return QStringLiteral("模拟后端
 
 void MockLauncherBackend::requestSnapshot()
 {
-    const QVariantMap profile{
-        {QStringLiteral("id"), m_profileId},
-        {QStringLiteral("name"), m_environmentName},
-        {QStringLiteral("rootPath"), QStringLiteral("")},
-        {QStringLiteral("comfyPath"), QStringLiteral("")},
-        {QStringLiteral("pythonPath"), QStringLiteral("")},
-        {QStringLiteral("gitPath"), QStringLiteral("git")},
-    };
+    const qsizetype index = profileIndex(m_profileId);
+    const QVariantMap profile = index >= 0 ? m_profiles.at(index).toMap() : QVariantMap{};
     const QVariantMap state{
-        {QStringLiteral("appVersion"), QStringLiteral("P0")},
+        {QStringLiteral("appVersion"), QStringLiteral(CJ_LAUNCHER_VERSION)},
         {QStringLiteral("theme"), m_theme},
         {QStringLiteral("status"), m_status},
         {QStringLiteral("running"), m_launchState == QStringLiteral("Running")},
@@ -31,13 +53,13 @@ void MockLauncherBackend::requestSnapshot()
         {QStringLiteral("taskBusy"), m_taskBusy},
         {QStringLiteral("comfyAddress"), m_launchState == QStringLiteral("Running") ? QStringLiteral("http://127.0.0.1:8188/") : QVariant{}},
         {QStringLiteral("currentProfileId"), m_profileId},
-        {QStringLiteral("profiles"), QVariantList{profile}},
-        {QStringLiteral("environment"), profile},
-        {QStringLiteral("launch"), QVariantMap{{QStringLiteral("host"), QStringLiteral("127.0.0.1")}, {QStringLiteral("port"), 8188}}},
-        {QStringLiteral("settings"), QVariantMap{{QStringLiteral("launchDestination"), QStringLiteral("canvas")}, {QStringLiteral("autoOpenBrowser"), false}}},
+        {QStringLiteral("profiles"), m_profiles},
+        {QStringLiteral("environment"), index >= 0 ? QVariant(profile) : QVariant{}},
+        {QStringLiteral("launch"), profile.value(QStringLiteral("launch"), defaultLaunch())},
+        {QStringLiteral("settings"), m_settings},
         {QStringLiteral("logs"), QVariant::fromValue(m_logs)},
         {QStringLiteral("progress"), m_progress},
-        {QStringLiteral("extensions"), QVariantMap{}},
+        {QStringLiteral("extensions"), QVariantList{}},
         {QStringLiteral("backendLabel"), label()},
     };
     emitEvent({{QStringLiteral("type"), QStringLiteral("snapshot")}, {QStringLiteral("state"), state}});
@@ -74,18 +96,168 @@ void MockLauncherBackend::execute(const QString& command, const QVariantMap& pay
     if (command == QStringLiteral("settings.setTheme")) {
         const QString requestedTheme = payload.value(QStringLiteral("theme")).toString();
         if (requestedTheme == QStringLiteral("gold") || requestedTheme == QStringLiteral("aurora")
-            || requestedTheme == QStringLiteral("nebula") || requestedTheme == QStringLiteral("light")) {
+            || requestedTheme == QStringLiteral("nebula")) {
             m_theme = requestedTheme;
             emitEvent({{QStringLiteral("type"), QStringLiteral("snapshot")},
                        {QStringLiteral("state"), QVariantMap{{QStringLiteral("theme"), m_theme}}}});
+            return;
         }
+        emitEvent({{QStringLiteral("type"), QStringLiteral("toast")},
+                   {QStringLiteral("severity"), QStringLiteral("error")},
+                   {QStringLiteral("code"), QStringLiteral("invalid_payload")},
+                   {QStringLiteral("command"), command},
+                   {QStringLiteral("message"), QStringLiteral("主题选项无效。")}});
+        return;
     }
+    if (command == QStringLiteral("settings.setValue")) {
+        editSetting(payload);
+        return;
+    }
+    if (command == QStringLiteral("device.status")) {
+        publishDeviceStatus();
+        return;
+    }
+    if (command == QStringLiteral("environment.check")) {
+        publishEnvironmentCheck();
+        return;
+    }
+    if (command == QStringLiteral("environment.select") || command == QStringLiteral("environment.save")
+        || command == QStringLiteral("environment.create") || command == QStringLiteral("environment.remove")) {
+        editEnvironment(command, payload);
+        return;
+    }
+    if (command == QStringLiteral("console.clear")) {
+        m_logs.clear();
+        emitEvent({{QStringLiteral("type"), QStringLiteral("logs")},
+                   {QStringLiteral("logs"), QStringList{}}});
+        return;
+    }
+    rejectUnsupported(command, payload);
+}
+
+qsizetype MockLauncherBackend::profileIndex(const QString& profileId) const
+{
+    for (qsizetype index = 0; index < m_profiles.size(); ++index) {
+        if (m_profiles.at(index).toMap().value(QStringLiteral("id")).toString() == profileId)
+            return index;
+    }
+    return -1;
+}
+
+void MockLauncherBackend::editSetting(const QVariantMap& payload)
+{
+    const QString name = payload.value(QStringLiteral("name")).toString();
+    const QVariant value = payload.value(QStringLiteral("value"));
+    const QVariant editId = payload.value(QStringLiteral("editId"));
+    if (payload.value(QStringLiteral("scope")).toString() == QStringLiteral("launch")) {
+        const qsizetype index = profileIndex(m_profileId);
+        if (index < 0 || payload.value(QStringLiteral("profileId")).toString() != m_profileId) {
+            emitEvent({{QStringLiteral("type"), QStringLiteral("settingRejected")},
+                       {QStringLiteral("editId"), editId},
+                       {QStringLiteral("message"), QStringLiteral("模拟环境已切换，请重新编辑。")}});
+            return;
+        }
+        QVariantMap profile = m_profiles.at(index).toMap();
+        QVariantMap launch = profile.value(QStringLiteral("launch")).toMap();
+        launch.insert(name, value);
+        profile.insert(QStringLiteral("launch"), launch);
+        m_profiles[index] = profile;
+    } else if (name == QStringLiteral("proxyAddress") || name == QStringLiteral("pipIndexUrl")
+               || name == QStringLiteral("gitMirrorPrefix") || name == QStringLiteral("huggingFaceEndpoint")) {
+        QVariantMap network = m_settings.value(QStringLiteral("network")).toMap();
+        network.insert(name, value);
+        m_settings.insert(QStringLiteral("network"), network);
+    } else {
+        m_settings.insert(name, value);
+    }
+    requestSnapshot();
+    emitEvent({{QStringLiteral("type"), QStringLiteral("settingSaved")},
+               {QStringLiteral("editId"), editId}, {QStringLiteral("value"), value}});
+}
+
+void MockLauncherBackend::editEnvironment(const QString& command, const QVariantMap& payload)
+{
+    const bool selecting = command == QStringLiteral("environment.select");
+    const bool creating = command == QStringLiteral("environment.create");
+    const QString id = payload.value(selecting ? QStringLiteral("id") : QStringLiteral("profileId")).toString();
+    const qsizetype index = profileIndex(id);
+    if (m_taskBusy || m_launchState == QStringLiteral("Running") || (!creating && index < 0)) {
+        emitEvent({{QStringLiteral("type"), QStringLiteral("environmentRejected")},
+                   {QStringLiteral("profileId"), id}, {QStringLiteral("editId"), payload.value(QStringLiteral("editId"))},
+                   {QStringLiteral("message"), QStringLiteral("当前无法修改模拟环境，请停止服务并刷新。")}});
+        return;
+    }
+    if (selecting) {
+        m_profileId = id;
+        requestSnapshot();
+        emitEvent({{QStringLiteral("type"), QStringLiteral("environmentSelected")},
+                   {QStringLiteral("profileId"), id}});
+        return;
+    }
+    if (creating) {
+        m_profileId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString name = payload.value(QStringLiteral("name")).toString().trimmed();
+        QVariantMap profile = mockProfile(m_profileId, name.isEmpty() ? QStringLiteral("模拟新环境") : name);
+        profile.insert(QStringLiteral("rootPath"), payload.value(QStringLiteral("path")));
+        profile.insert(QStringLiteral("comfyPath"), payload.value(QStringLiteral("path")));
+        profile.insert(QStringLiteral("pythonPath"), payload.value(QStringLiteral("python")));
+        profile.insert(QStringLiteral("gitPath"), payload.value(QStringLiteral("git")));
+        m_profiles.append(profile);
+        requestSnapshot();
+        return;
+    }
+    if (command == QStringLiteral("environment.remove")) {
+        m_profiles.removeAt(index);
+        if (id == m_profileId) {
+            m_profileId = m_profiles.isEmpty() ? QString{}
+                : m_profiles.first().toMap().value(QStringLiteral("id")).toString();
+        }
+        requestSnapshot();
+        return;
+    }
+    QVariantMap profile = m_profiles.at(index).toMap();
+    for (const QString& key : {QStringLiteral("comfyPath"), QStringLiteral("pythonPath"),
+                               QStringLiteral("gitPath"), QStringLiteral("rootPath")}) {
+        if (payload.contains(key)) profile.insert(key, payload.value(key));
+    }
+    m_profiles[index] = profile;
+    requestSnapshot();
+    emitEvent({{QStringLiteral("type"), QStringLiteral("environmentSaved")},
+               {QStringLiteral("profileId"), id}, {QStringLiteral("editId"), payload.value(QStringLiteral("editId"))},
+               {QStringLiteral("paths"), profile}});
+}
+
+void MockLauncherBackend::publishDeviceStatus()
+{
+    const QVariantMap memory{{QStringLiteral("usedMiB"), 7168}, {QStringLiteral("totalMiB"), 32768}};
+    const QVariantMap gpu{{QStringLiteral("name"), QStringLiteral("模拟 GPU")},
+                          {QStringLiteral("utilization"), 26}, {QStringLiteral("usedMiB"), 4096},
+                          {QStringLiteral("totalMiB"), 12288}, {QStringLiteral("temperature"), 45}};
+    emitEvent({{QStringLiteral("type"), QStringLiteral("deviceStatus")},
+               {QStringLiteral("status"), QVariantMap{{QStringLiteral("memory"), memory}, {QStringLiteral("gpu"), gpu}}}});
+}
+
+void MockLauncherBackend::publishEnvironmentCheck()
+{
+    if (m_profileId.isEmpty()) {
+        emitEvent({{QStringLiteral("type"), QStringLiteral("toast")},
+                   {QStringLiteral("severity"), QStringLiteral("error")},
+                   {QStringLiteral("message"), QStringLiteral("请先选择模拟环境。")}});
+        return;
+    }
+    appendLog(QStringLiteral("INFO"), QStringLiteral("模拟环境检查结束。"));
+    emitEvent({{QStringLiteral("type"), QStringLiteral("toast")},
+               {QStringLiteral("severity"), QStringLiteral("info")},
+               {QStringLiteral("message"), QStringLiteral("模拟环境检查结束。")}});
 }
 
 void MockLauncherBackend::submitFiles(const QString& command, const QVariantMap& payload,
                                       const QStringList& localPaths)
 {
-    Q_UNUSED(payload)
+    if (command != QStringLiteral("models.move") && command != QStringLiteral("tela.importAsset")) {
+        rejectUnsupported(command, payload);
+        return;
+    }
     const QString action = command == QStringLiteral("models.move")
         ? QStringLiteral("模型文件") : QStringLiteral("Tela 素材");
     emitEvent({{QStringLiteral("type"), QStringLiteral("toast")},
@@ -97,6 +269,12 @@ void MockLauncherBackend::start()
 {
     if (m_launchState != QStringLiteral("Stopped") && m_launchState != QStringLiteral("Failed")) {
         emitEvent({{QStringLiteral("type"), QStringLiteral("toast")}, {QStringLiteral("message"), QStringLiteral("服务当前无法启动。")}});
+        return;
+    }
+    if (m_profileId.isEmpty()) {
+        emitEvent({{QStringLiteral("type"), QStringLiteral("toast")},
+                   {QStringLiteral("severity"), QStringLiteral("error")},
+                   {QStringLiteral("message"), QStringLiteral("请先选择模拟环境。")}});
         return;
     }
     const quint64 generation = ++m_generation;
@@ -233,4 +411,20 @@ void MockLauncherBackend::appendLog(const QString& level, const QString& message
 void MockLauncherBackend::emitEvent(QVariantMap event)
 {
     emit eventReceived(event);
+}
+
+void MockLauncherBackend::rejectUnsupported(const QString& command, const QVariantMap& payload)
+{
+    QVariantMap event{
+        {QStringLiteral("type"), QStringLiteral("toast")},
+        {QStringLiteral("severity"), QStringLiteral("error")},
+        {QStringLiteral("code"), QStringLiteral("unsupported_command")},
+        {QStringLiteral("command"), command},
+        {QStringLiteral("message"), QStringLiteral("当前模拟后端未实现该命令：%1").arg(command)},
+    };
+    const QString requestId = payload.value(QStringLiteral("requestId")).toString();
+    if (!requestId.isEmpty()) event.insert(QStringLiteral("requestId"), requestId);
+    const QString environmentId = payload.value(QStringLiteral("environmentId")).toString();
+    if (!environmentId.isEmpty()) event.insert(QStringLiteral("environmentId"), environmentId);
+    emitEvent(event);
 }

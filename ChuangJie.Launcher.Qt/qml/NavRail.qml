@@ -10,175 +10,256 @@ Rectangle {
     required property Theme theme
     required property string environmentName
     required property string backendLabel
-    property string currentPage: "dashboard"
+    property string currentPage: "home"
+    property bool expanded: true
+    property string appVersion: "C++23"
     signal navigate(string page)
 
-    color: rail.theme.sidebar
+    color: rail.theme.window
     border.color: rail.theme.border
-    border.width: 1
-    radius: 14
+    border.width: 0
+
+    readonly property color inactiveText: Qt.lighter(rail.theme.textMuted, 1.08)
 
     ListModel {
         id: navItems
-        ListElement { page: "dashboard"; label: "启动台"; glyph: "▣" }
-        ListElement { page: "logs"; label: "运行日志"; glyph: "≡" }
-        ListElement { page: "settings"; label: "设置"; glyph: "⚙" }
+        ListElement { route: "home"; label: "启动台"; glyph: "⌂" }
+        ListElement { route: "canvas"; label: "工作画布"; glyph: "◫" }
+        ListElement { route: "agents"; label: "智能体"; glyph: "✦" }
+        ListElement { route: "models"; label: "模型管理"; glyph: "▣" }
+        ListElement { route: "materials"; label: "素材管理"; glyph: "▧" }
+        ListElement { route: "plugins"; label: "插件管理"; glyph: "⬡" }
+        ListElement { route: "versions"; label: "环境管理"; glyph: "◫" }
+        ListElement { route: "console"; label: "控制台"; glyph: "≡" }
+        ListElement { route: "settings"; label: "设置"; glyph: "⚙" }
+    }
+
+    Rectangle {
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: 1
+        color: rail.theme.border
     }
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 14
         spacing: 0
 
-        RowLayout {
+        Item {
             Layout.fillWidth: true
-            Layout.preferredHeight: 50
-            spacing: 10
+            Layout.preferredHeight: Math.max(84, Math.min(120, rail.height * 0.12))
 
-            Rectangle {
-                Layout.preferredWidth: 36
-                Layout.preferredHeight: 36
-                radius: 10
-                color: rail.theme.accent
-                Text {
-                    anchors.centerIn: parent
-                    text: "创"
-                    color: rail.theme.window
-                    font.family: "Segoe UI"
-                    font.pixelSize: 19
-                    font.bold: true
-                }
-            }
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: rail.expanded ? Math.max(20, Math.min(34, rail.width * 0.14)) : 14
+                anchors.rightMargin: rail.expanded ? 12 : 0
+                spacing: 13
 
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 1
-                Text {
-                    Layout.fillWidth: true
-                    text: "创界"
-                    color: rail.theme.text
-                    font.family: "Segoe UI"
-                    font.pixelSize: 18
-                    font.bold: true
+                Image {
+                    Layout.preferredWidth: 43
+                    Layout.preferredHeight: 43
+                    Layout.alignment: Qt.AlignVCenter
+                    source: "qrc:/qt/qml/ChuangJie/Launcher/chuangjie.svg"
+                    sourceSize.width: 86
+                    sourceSize.height: 86
+                    fillMode: Image.PreserveAspectFit
+                    visible: rail.expanded
                 }
-                Text {
-                    Layout.fillWidth: true
-                    text: "ComfyUI 启动器"
-                    color: rail.theme.textMuted
-                    font.family: "Segoe UI"
-                    font.pixelSize: 11
-                    elide: Text.ElideRight
-                }
-            }
-        }
-
-        Item { Layout.preferredHeight: 22 }
-        Text {
-            Layout.fillWidth: true
-            text: "工作区"
-            color: rail.theme.textFaint
-            font.family: "Segoe UI"
-            font.pixelSize: 11
-        }
-        Item { Layout.preferredHeight: 8 }
-
-        Repeater {
-            model: navItems
-            delegate: Button {
-                id: navButton
-                required property string page
-                required property string label
-                required property string glyph
-                objectName: "nav" + page
-                Layout.fillWidth: true
-                Layout.preferredHeight: 42
-                Layout.bottomMargin: 5
-                checkable: true
-                checked: rail.currentPage === page
-                text: label
-                onClicked: rail.navigate(page)
-                padding: 0
-                background: Rectangle {
-                    radius: 9
-                    color: navButton.checked ? rail.theme.accentSoft : "transparent"
-                    border.color: navButton.activeFocus ? rail.theme.focusRing
-                                      : navButton.checked ? rail.theme.borderStrong : "transparent"
-                    border.width: navButton.activeFocus || navButton.checked ? 1 : 0
-                }
-                contentItem: RowLayout {
-                    spacing: 10
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.leftMargin: 11
-                    anchors.rightMargin: 10
+                Rectangle {
+                    visible: !rail.expanded
+                    Layout.preferredWidth: 40
+                    Layout.preferredHeight: 40
+                    radius: 11
+                    color: rail.theme.accentSoft
                     Text {
-                        Layout.preferredWidth: 21
-                        text: navButton.glyph
-                        color: navButton.checked ? rail.theme.accent : rail.theme.textFaint
-                        font.family: "Segoe UI Symbol"
-                        font.pixelSize: 16
-                        horizontalAlignment: Text.AlignHCenter
+                        anchors.centerIn: parent
+                        text: "创"
+                        color: rail.theme.accent
+                        font.family: "Segoe UI"
+                        font.pixelSize: 20
+                        font.bold: true
+                    }
+                }
+
+                ColumnLayout {
+                    visible: rail.expanded
+                    Layout.fillWidth: true
+                    spacing: 0
+                    Text {
+                        Layout.fillWidth: true
+                        text: "创界"
+                        color: rail.theme.text
+                        font.family: "Segoe UI"
+                        font.pixelSize: 23
+                        font.weight: Font.Bold
+                        elide: Text.ElideRight
                     }
                     Text {
                         Layout.fillWidth: true
-                        text: navButton.label
-                        color: navButton.checked ? rail.theme.text : rail.theme.textMuted
+                        text: "ComfyUI 启动器"
+                        color: rail.theme.textMuted
                         font.family: "Segoe UI"
-                        font.pixelSize: 14
-                        verticalAlignment: Text.AlignVCenter
-                    }
-                    Text {
-                        visible: navButton.checked
-                        text: "›"
-                        color: rail.theme.gold
-                        font.family: "Segoe UI"
-                        font.pixelSize: 18
+                        font.pixelSize: 12
+                        elide: Text.ElideRight
                     }
                 }
             }
         }
 
-        Item { Layout.fillHeight: true }
+        Flickable {
+            id: navFlick
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            clip: true
+            contentWidth: width
+            contentHeight: navColumn.implicitHeight + 12
+            boundsBehavior: Flickable.StopAtBounds
+
+            Column {
+                id: navColumn
+                x: 13
+                y: 6
+                width: navFlick.width - 26
+                spacing: 6
+
+                Repeater {
+                    model: navItems
+                    delegate: Item {
+                        id: navDelegate
+                        required property string route
+                        required property string label
+                        required property string glyph
+                        readonly property string compatibilityName: route === "home"
+                                                                   ? "navdashboard"
+                                                                   : route === "console" ? "navlogs"
+                                                                   : route === "settings" ? "navsettings"
+                                                                   : "nav" + route
+                        width: navColumn.width
+                        height: route === "models"
+                                ? Math.max(43, Math.min(54, rail.height * 0.0555)) + 34
+                                : Math.max(43, Math.min(54, rail.height * 0.0555))
+
+                        Rectangle {
+                            visible: navDelegate.route === "models"
+                            anchors.top: parent.top
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.topMargin: 8
+                            height: 1
+                            color: rail.theme.border
+                        }
+
+                        Button {
+                            id: navSurface
+                            objectName: navDelegate.compatibilityName
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            height: Math.max(43, Math.min(54, rail.height * 0.0555))
+                            padding: 0
+                            text: navDelegate.label
+                            onClicked: rail.navigate(navDelegate.route)
+                            background: Rectangle {
+                                radius: 11
+                                border.width: navSurface.visualFocus ? 2 : 0
+                                border.color: rail.theme.focusRing
+                                color: rail.currentPage === navDelegate.route
+                                       ? rail.theme.accentSoft
+                                       : navSurface.hovered ? rail.theme.field : "transparent"
+
+                                Rectangle {
+                                    visible: rail.currentPage === navDelegate.route
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 3
+                                    height: parent.height * 0.42
+                                    radius: 2
+                                    color: rail.theme.accent
+                                }
+                            }
+                            contentItem: Item {
+                                Row {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    anchors.left: parent.left
+                                    anchors.leftMargin: rail.expanded
+                                                      ? Math.max(16, Math.min(26, rail.width * 0.1))
+                                                      : Math.round((parent.width - 19) / 2)
+                                    spacing: 15
+
+                                    Text {
+                                        width: 20
+                                        height: 22
+                                        text: navDelegate.glyph
+                                        color: rail.currentPage === navDelegate.route
+                                               ? rail.theme.accent : rail.inactiveText
+                                        font.family: "Segoe UI Symbol"
+                                        font.pixelSize: 18
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                    Text {
+                                        visible: rail.expanded
+                                        text: navDelegate.label
+                                        color: rail.currentPage === navDelegate.route
+                                               ? rail.theme.accent
+                                               : navSurface.hovered ? rail.theme.text : rail.inactiveText
+                                        font.family: "Segoe UI"
+                                        font.pixelSize: 15
+                                        font.weight: rail.currentPage === navDelegate.route
+                                                     ? Font.DemiBold : Font.Normal
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Rectangle {
             Layout.fillWidth: true
-            Layout.preferredHeight: 96
-            radius: 10
-            color: rail.theme.panelRaised
-            border.color: rail.theme.border
-            border.width: 1
-            ColumnLayout {
-                anchors.fill: parent
-                anchors.margins: 11
-                spacing: 4
-                Text {
-                    text: "当前环境"
-                    color: rail.theme.textFaint
-                    font.family: "Segoe UI"
-                    font.pixelSize: 11
-                }
-                Text {
-                    Layout.fillWidth: true
-                    text: rail.environmentName.length > 0 ? rail.environmentName : "未选择环境"
-                    textFormat: Text.PlainText
-                    color: rail.theme.text
-                    font.family: "Segoe UI"
-                    font.pixelSize: 13
-                    font.bold: true
-                    elide: Text.ElideRight
-                }
-                Text {
-                    Layout.fillWidth: true
-                    text: rail.backendLabel
-                    textFormat: Text.PlainText
-                    color: rail.theme.gold
-                    font.family: "Segoe UI"
-                    font.pixelSize: 10
-                    elide: Text.ElideRight
-                }
+            Layout.preferredHeight: 1
+            Layout.leftMargin: rail.expanded ? 25 : 12
+            Layout.rightMargin: rail.expanded ? 25 : 12
+            color: rail.theme.border
+        }
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.preferredHeight: rail.expanded ? 72 : 62
+            Layout.leftMargin: rail.expanded ? 25 : 0
+            Layout.rightMargin: rail.expanded ? 25 : 0
+            Layout.topMargin: 10
+            Layout.bottomMargin: 12
+            spacing: 2
+
+            Text {
+                Layout.alignment: rail.expanded ? Qt.AlignLeft : Qt.AlignHCenter
+                text: rail.expanded ? "v" + rail.appVersion : "v"
+                color: rail.theme.textMuted
+                font.family: "Segoe UI"
+                font.pixelSize: rail.expanded ? 12 : 11
+            }
+            Text {
+                visible: rail.expanded
+                Layout.fillWidth: true
+                text: rail.environmentName.length > 0 ? rail.environmentName : "未选择环境"
+                color: rail.theme.text
+                font.family: "Segoe UI"
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+            }
+            Text {
+                visible: rail.expanded
+                Layout.fillWidth: true
+                text: rail.backendLabel
+                color: rail.theme.accent
+                font.family: "Segoe UI"
+                font.pixelSize: 10
+                elide: Text.ElideRight
             }
         }
     }
 }
-
-
-
