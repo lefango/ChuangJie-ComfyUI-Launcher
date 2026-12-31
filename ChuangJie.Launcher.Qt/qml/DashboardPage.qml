@@ -112,7 +112,7 @@ Flickable {
                 "fill": temperature === null ? 0
                         : Math.max(0, Math.min(100, temperature * 100 / temperatureScale)),
                 "detail": temperature === null ? "—" : temperature >= 85 ? "偏高" : "正常",
-                "state": temperature === null ? "无数据" : temperature >= 85 ? "偏高" : "正常"
+                "state": temperature === null ? "无数据" : temperature >= 85 ? "偏高" : theme.isGold ? "平稳" : "正常"
             }
         ]
     }
@@ -167,12 +167,8 @@ Flickable {
 
     function deviceMetricTone(tone) {
         if (tone === "memory") return page.theme.highlight
-        if (tone === "vram") return Qt.rgba(page.theme.shade.r * 0.65 + page.theme.accent.r * 0.35,
-                                            page.theme.shade.g * 0.65 + page.theme.accent.g * 0.35,
-                                            page.theme.shade.b * 0.65 + page.theme.accent.b * 0.35, 1)
-        if (tone === "temperature") return Qt.rgba(page.theme.shade.r * 0.66 + page.theme.highlight.r * 0.34,
-                                                    page.theme.shade.g * 0.66 + page.theme.highlight.g * 0.34,
-                                                    page.theme.shade.b * 0.66 + page.theme.highlight.b * 0.34, 1)
+        if (tone === "vram") return Qt.tint(theme.accent, Qt.alpha(theme.shade, theme.isGold ? 0.35 : 0.65))
+        if (tone === "temperature") return Qt.tint(theme.highlight, Qt.alpha(theme.shade, 0.66))
         return page.theme.accent
     }
 
@@ -276,6 +272,114 @@ Flickable {
         }
     }
 
+    component GlassSheen: Rectangle {
+        id: sheen
+        anchors.fill: parent
+        gradient: Gradient {
+            GradientStop { position: 0.0; color: "#e6fffbed" }
+            GradientStop { position: 0.06; color: "#54fff8e6" }
+            GradientStop { position: 0.38; color: "#06ffffff" }
+            GradientStop { position: 0.56; color: "#00ffffff" }
+            GradientStop { position: 0.84; color: "#1891570e" }
+            GradientStop { position: 0.96; color: "#35ffdf99" }
+            GradientStop { position: 1.0; color: "#99fff5d6" }
+        }
+        Rectangle {
+            anchors.fill: parent
+            radius: sheen.radius
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0.0; color: "#70fffbe9" }
+                GradientStop { position: 0.055; color: "#17ffffff" }
+                GradientStop { position: 0.28; color: "#00ffffff" }
+                GradientStop { position: 0.93; color: "#00ffffff" }
+                GradientStop { position: 1.0; color: "#63fff8e6" }
+            }
+        }
+        Behavior on opacity { NumberAnimation { duration: 140 } }
+    }
+
+    component FolderIcon: Canvas {
+        required property Theme theme
+        required property string folder
+        property real opening: 0
+        width: 48
+        height: 36
+        antialiasing: true
+        Behavior on opening { NumberAnimation { duration: 300; easing.type: Easing.OutCubic } }
+        onOpeningChanged: requestPaint()
+        onVisibleChanged: if (visible) requestPaint()
+
+        onPaint: {
+            const ctx = getContext("2d")
+            ctx.reset()
+            ctx.fillStyle = String(theme.shade)
+            ctx.beginPath()
+            ctx.roundedRect(1, 1, 18, 13, 5, 5)
+            ctx.fill()
+            ctx.beginPath()
+            ctx.roundedRect(1, 5, 40, 30, 5, 5)
+            ctx.fill()
+
+            // Hinge the front at the bottom edge, revealing the sheet as it opens.
+            ctx.fillStyle = String(theme.highlight)
+            ctx.beginPath()
+            ctx.roundedRect(4, 7, 34, 22, 3, 3)
+            ctx.fill()
+            const tilt = (5 + 8 * opening) * Math.PI / 180
+            ctx.setTransform(1, 0, -Math.tan(tilt), 1 - 0.1 * opening, 2, 35)
+            const front = ctx.createLinearGradient(2, -27, 35, 0)
+            front.addColorStop(0, String(theme.highlight))
+            front.addColorStop(0.54, String(theme.accent))
+            front.addColorStop(1, String(Qt.tint(theme.accent, Qt.alpha(theme.shade, 0.65))))
+            ctx.fillStyle = front
+            ctx.beginPath()
+            ctx.roundedRect(0, -27, 40, 27, 5, 5)
+            ctx.fill()
+            const rim = ctx.createLinearGradient(0, -27, 0, 0)
+            rim.addColorStop(0, "rgba(255,255,255,0.90)")
+            rim.addColorStop(0.55, "rgba(255,255,255,0.08)")
+            rim.addColorStop(1, "rgba(255,240,190,0.62)")
+            ctx.strokeStyle = rim
+            ctx.stroke()
+
+            ctx.resetTransform()
+            ctx.translate(23 + 2 * opening, 21.5 + 1.5 * opening)
+            ctx.strokeStyle = String(Qt.tint(theme.accentText, Qt.alpha(theme.accent, 0.36)))
+            ctx.lineWidth = 1.6
+            ctx.lineJoin = "round"
+            ctx.lineCap = "round"
+            const directional = folder === "input" || folder === "output"
+            ctx.beginPath()
+            ctx.moveTo(-7, directional ? -2 : 4)
+            ctx.lineTo(-7, -4)
+            ctx.quadraticCurveTo(-7, -6, -5, -6)
+            ctx.lineTo(-2, -6)
+            ctx.lineTo(0, -4)
+            ctx.lineTo(5, -4)
+            ctx.quadraticCurveTo(7, -4, 7, -2)
+            ctx.lineTo(7, 4)
+            ctx.quadraticCurveTo(7, 6, 5, 6)
+            ctx.lineTo(-5, 6)
+            ctx.quadraticCurveTo(-7, 6, -7, 4)
+            if (folder === "custom_nodes") {
+                ctx.moveTo(0, -1.5)
+                ctx.lineTo(0, 3.5)
+                ctx.moveTo(-2.5, 1)
+                ctx.lineTo(2.5, 1)
+            } else if (directional) {
+                const tip = folder === "input" ? 1 : -8
+                const base = folder === "input" ? -2 : -5
+                ctx.moveTo(-8, 1)
+                ctx.lineTo(1, 1)
+                ctx.moveTo(base, -2)
+                ctx.lineTo(tip, 1)
+                ctx.lineTo(base, 4)
+            }
+            ctx.stroke()
+        }
+    }
+
     ColumnLayout {
         id: contentColumn
         width: Math.min(page.width, 1790)
@@ -289,7 +393,14 @@ Flickable {
             Layout.fillWidth: true
             Layout.leftMargin: 22
             Layout.rightMargin: 22
-            Layout.preferredHeight: Math.max(248, Math.min(410, page.height * 0.49))
+            Layout.preferredHeight: {
+                const sceneHeight = Math.min(410, page.height * 0.49)
+                if (!page.theme.isGold) return Math.max(248, sceneHeight)
+                // Leave room for both status cards and the complete row of folders.
+                const available = page.height - devicePanel.panelHeight - folderSection.implicitHeight
+                                  - contentColumn.spacing * 2 - 14
+                return Math.max(212, Math.min(sceneHeight, available))
+            }
             radius: 19
             color: page.theme.window
             border.color: page.theme.borderStrong
@@ -440,6 +551,7 @@ Flickable {
                     Button {
                         id: startButton
                         objectName: "startButton"
+                        readonly property bool glass: page.theme.isGold && !page.adapter.running
                         Layout.preferredWidth: Math.max(168, Math.min(210, page.width * 0.165))
                         Layout.preferredHeight: Math.max(46, Math.min(58, page.height * 0.059))
                         enabled: !page.startDisabled
@@ -448,30 +560,38 @@ Flickable {
                         onClicked: page.launchAction()
                         padding: 0
                         background: Rectangle {
-                            radius: 12
+                            radius: startButton.glass ? height / 2 : 12
                             color: page.adapter.running ? page.theme.danger : page.theme.accent
                             border.color: startButton.visualFocus || startButton.hovered
                                           ? page.theme.highlight : "transparent"
                             border.width: startButton.visualFocus ? 2 : (startButton.hovered ? 1 : 0)
+                            GlassSheen {
+                                visible: startButton.glass
+                                radius: height / 2
+                                opacity: startButton.down ? 0.24 : startButton.hovered ? 1 : 0.74
+                            }
                         }
 
-                        contentItem: Row {
-                            anchors.centerIn: parent
-                            spacing: 10
-                            Text {
+                        contentItem: Item {
+                            Row {
+                                x: page.theme.isGold ? Math.round((parent.width - width) / 2) : 0
                                 anchors.verticalCenter: parent.verticalCenter
-                                text: page.transitioning ? "◌" : page.adapter.running ? "■" : "▶"
-                                color: page.adapter.running ? "#ffffff" : page.theme.accentText
-                                font.family: "Segoe UI Symbol"
-                                font.pixelSize: 17
-                            }
-                            Text {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: page.actionText
-                                color: page.adapter.running ? "#ffffff" : page.theme.accentText
-                                font.family: "Segoe UI"
-                                font.pixelSize: 17
-                                font.weight: Font.Bold
+                                spacing: 10
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: page.transitioning ? "◌" : page.adapter.running ? "■" : "▶"
+                                    color: page.adapter.running ? "#ffffff" : page.theme.accentText
+                                    font.family: "Segoe UI Symbol"
+                                    font.pixelSize: 17
+                                }
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: page.actionText
+                                    color: page.adapter.running ? "#ffffff" : page.theme.accentText
+                                    font.family: "Segoe UI"
+                                    font.pixelSize: 17
+                                    font.weight: Font.Bold
+                                }
                             }
                         }
                     }
@@ -611,9 +731,18 @@ Flickable {
             Rectangle {
                 id: devicePanel
                 objectName: "deviceStatusPanel"
+                readonly property bool gold: page.theme.isGold
+                readonly property color track: gold ? Qt.tint(page.theme.surface, Qt.alpha(page.theme.text, 0.12))
+                                                    : page.theme.border
+                readonly property int sideInset: gold ? Math.max(19, Math.min(32, (contentColumn.width - 44) * 0.022)) : 18
+                readonly property int verticalInset: !gold ? 18 : Window.height <= 800 ? 15 : Math.min(28, Window.height * 0.025)
+                readonly property int headerGap: gold ? Math.max(14, Math.min(30, Window.height * 0.028)) : 8
+                readonly property int labelGap: gold ? Math.max(8, Math.min(16, Window.height * 0.012)) : 6
+                readonly property int dialSize: Math.min(Window.height * 0.128, 144)
+                readonly property int panelHeight: gold ? verticalInset * 2 + 26 + headerGap + dialSize + labelGap + 42 : 206
                 Layout.fillWidth: true
-                Layout.preferredWidth: 142
-                Layout.preferredHeight: 206
+                Layout.preferredWidth: gold && contentColumn.width - 44 <= 875 ? 122 : 142
+                Layout.preferredHeight: panelHeight
                 radius: 16
                 color: page.theme.surface
                 border.color: page.theme.border
@@ -622,15 +751,42 @@ Flickable {
 
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.margins: 18
-                    spacing: 8
+                    anchors.leftMargin: devicePanel.sideInset
+                    anchors.rightMargin: devicePanel.sideInset
+                    anchors.topMargin: devicePanel.verticalInset
+                    anchors.bottomMargin: devicePanel.verticalInset
+                    spacing: devicePanel.headerGap
 
                     RowLayout {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 24
-                        spacing: 8
+                        Layout.preferredHeight: devicePanel.gold ? 26 : 24
+                        spacing: devicePanel.gold ? 10 : 8
 
+                        Canvas {
+                            visible: devicePanel.gold
+                            Layout.preferredWidth: 19
+                            Layout.preferredHeight: 19
+                            antialiasing: true
+                            onVisibleChanged: if (visible) requestPaint()
+                            onPaint: {
+                                const ctx = getContext("2d")
+                                ctx.reset()
+                                ctx.strokeStyle = String(page.theme.accent)
+                                ctx.lineWidth = 1.7
+                                ctx.lineCap = "round"
+                                ctx.lineJoin = "round"
+                                ctx.beginPath()
+                                ctx.moveTo(1.5, 9.5)
+                                ctx.lineTo(5.2, 9.5)
+                                ctx.lineTo(8.1, 2)
+                                ctx.lineTo(11.6, 17)
+                                ctx.lineTo(14.1, 9.5)
+                                ctx.lineTo(17.5, 9.5)
+                                ctx.stroke()
+                            }
+                        }
                         Text {
+                            visible: !devicePanel.gold
                             text: "∿"
                             color: page.theme.accent
                             font.family: "Segoe UI Symbol"
@@ -650,16 +806,25 @@ Flickable {
                             text: page.deviceGpuName
                             color: page.theme.textMuted
                             font.family: "Segoe UI"
-                            font.pixelSize: 12
+                            font.pixelSize: devicePanel.gold ? 13 : 12
                             elide: Text.ElideRight
                             horizontalAlignment: Text.AlignRight
                         }
                         Rectangle {
+                            id: deviceStyleButton
                             objectName: "deviceStyleButton"
-                            Layout.preferredWidth: 28
+                            activeFocusOnTab: devicePanel.gold
+                            Accessible.role: Accessible.Button
+                            Accessible.name: "设备状态样式"
+                            Accessible.onPressAction: page.deviceStyleMenuOpen = !page.deviceStyleMenuOpen
+                            Keys.onReturnPressed: page.deviceStyleMenuOpen = !page.deviceStyleMenuOpen
+                            Keys.onSpacePressed: page.deviceStyleMenuOpen = !page.deviceStyleMenuOpen
+                            readonly property color stroke: devicePanel.gold && (deviceStyleMouse.containsMouse || page.deviceStyleMenuOpen)
+                                                            ? page.theme.accent : page.theme.textMuted
+                            Layout.preferredWidth: devicePanel.gold ? 26 : 28
                             Layout.preferredHeight: 26
                             radius: 6
-                            color: deviceStyleMouse.containsMouse || page.deviceStyleMenuOpen
+                            color: deviceStyleMouse.containsMouse || page.deviceStyleMenuOpen || activeFocus
                                    ? page.theme.hover : "transparent"
 
                             Column {
@@ -675,15 +840,18 @@ Flickable {
                                         Rectangle {
                                             anchors.fill: parent
                                             radius: 1
-                                            color: page.theme.textMuted
+                                            color: deviceStyleButton.stroke
                                         }
                                         Rectangle {
-                                            x: menuDot.modelData === 0 ? 3 : menuDot.modelData === 1 ? 9 : 6
+                                            x: devicePanel.gold ? (menuDot.modelData === 1 ? 8 : 2)
+                                                                : menuDot.modelData === 0 ? 3 : menuDot.modelData === 1 ? 9 : 6
                                             anchors.verticalCenter: parent.verticalCenter
-                                            width: 4
-                                            height: 4
-                                            radius: 2
-                                            color: page.theme.accent
+                                            width: devicePanel.gold ? 5 : 4
+                                            height: width
+                                            radius: width / 2
+                                            color: devicePanel.gold ? page.theme.surface : page.theme.accent
+                                            border.width: devicePanel.gold ? 1 : 0
+                                            border.color: deviceStyleButton.stroke
                                         }
                                     }
                                 }
@@ -699,32 +867,54 @@ Flickable {
                     }
 
                     Item {
+                        id: metricArea
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         clip: true
+                        Connections {
+                            target: page
+                            function onDeviceStyleChanged() {
+                                if (devicePanel.gold && metricArea.visible) revealMetrics.restart()
+                            }
+                        }
+                        ParallelAnimation {
+                            id: revealMetrics
+                            NumberAnimation { target: metricArea; property: "opacity"; from: 0; to: 1; duration: 300; easing.type: Easing.OutCubic }
+                            NumberAnimation { target: metricOffset; property: "y"; from: 6; to: 0; duration: 300; easing.type: Easing.OutCubic }
+                        }
+                        transform: Translate { id: metricOffset }
 
                         Row {
+                            id: ringRow
                             anchors.fill: parent
                             visible: page.deviceStyle === "rings"
-                            spacing: 8
+                            spacing: devicePanel.gold ? width * (width <= 370 ? 0.014 : 0.02) : 8
 
                             Repeater {
-                                model: page.deviceMetrics
+                                model: page.deviceMetrics.length
                                 delegate: Item {
                                     id: ringMetric
-                                    required property var modelData
-                                    readonly property real ringSize: Math.min(width - 4, height - 46, 98)
-                                    width: (parent.width - 24) / 4
+                                    required property int index
+                                    readonly property var modelData: page.deviceMetrics[index]
+                                    readonly property real ringSize: devicePanel.gold
+                                        ? Math.min(width, devicePanel.dialSize, height - devicePanel.labelGap - 41)
+                                        : Math.min(width - 4, height - 46, 98)
+                                    width: (ringRow.width - ringRow.spacing * 3) / 4
                                     height: parent.height
 
                                     Canvas {
                                         id: metricRing
                                         anchors.horizontalCenter: parent.horizontalCenter
-                                        y: 0
+                                        y: devicePanel.gold ? Math.max(0, (parent.height - height - devicePanel.labelGap - 41) / 2) : 0
                                         width: ringMetric.ringSize
                                         height: width
+                                        antialiasing: devicePanel.gold
                                         property real fill: Math.max(0, Math.min(100, Number(ringMetric.modelData.fill || 0)))
                                         property color tone: page.deviceMetricTone(ringMetric.modelData.tone)
+                                        Behavior on fill {
+                                            enabled: devicePanel.gold && metricRing.visible
+                                            NumberAnimation { duration: 430; easing.type: Easing.OutCubic }
+                                        }
                                         onFillChanged: requestPaint()
                                         onToneChanged: requestPaint()
                                         onWidthChanged: requestPaint()
@@ -733,27 +923,32 @@ Flickable {
                                             ctx.clearRect(0, 0, width, height)
                                             if (width <= 0 || height <= 0) return
                                             const center = width / 2
-                                            const outerRadius = width * 0.46
+                                            const gold = devicePanel.gold
+                                            const unit = width / 220
+                                            const tickCount = gold ? 64 : 36
+                                            const outerRadius = gold ? 106.5 * unit : width * 0.46
+                                            const innerRadius = outerRadius - (gold ? 5 * unit : 3)
                                             ctx.save()
                                             ctx.strokeStyle = String(page.theme.textMuted)
-                                            ctx.globalAlpha = 0.48
-                                            ctx.lineWidth = Math.max(1.2, width * 0.018)
-                                            for (let index = 0; index < 36; ++index) {
-                                                const angle = index * Math.PI * 2 / 36 - Math.PI / 2
+                                            ctx.globalAlpha = gold ? 0.45 : 0.48
+                                            ctx.lineWidth = gold ? 2 * unit : Math.max(1.2, width * 0.018)
+                                            if (gold) ctx.lineCap = "butt"
+                                            for (let tick = 0; tick < tickCount; ++tick) {
+                                                const angle = tick * Math.PI * 2 / tickCount - Math.PI / 2
                                                 ctx.beginPath()
                                                 ctx.moveTo(center + Math.cos(angle) * outerRadius,
                                                            center + Math.sin(angle) * outerRadius)
-                                                ctx.lineTo(center + Math.cos(angle) * (outerRadius - 3),
-                                                           center + Math.sin(angle) * (outerRadius - 3))
+                                                ctx.lineTo(center + Math.cos(angle) * innerRadius,
+                                                           center + Math.sin(angle) * innerRadius)
                                                 ctx.stroke()
                                             }
                                             ctx.restore()
-                                            const radius = width * 0.36
+                                            const radius = gold ? 86 * unit : width * 0.36
                                             ctx.beginPath()
                                             ctx.arc(center, center, radius, 0, Math.PI * 2)
-                                            ctx.strokeStyle = String(page.theme.borderStrong)
-                                            ctx.globalAlpha = 0.42
-                                            ctx.lineWidth = Math.max(5, width * 0.085)
+                                            ctx.strokeStyle = String(gold ? devicePanel.track : page.theme.borderStrong)
+                                            ctx.globalAlpha = gold ? 1 : 0.42
+                                            ctx.lineWidth = gold ? 12 * unit : Math.max(5, width * 0.085)
                                             ctx.lineCap = "round"
                                             ctx.stroke()
                                             if (fill > 0) {
@@ -761,6 +956,16 @@ Flickable {
                                                 ctx.arc(center, center, radius, -Math.PI / 2,
                                                         -Math.PI / 2 + Math.PI * 2 * fill / 100)
                                                 ctx.strokeStyle = String(metricRing.tone)
+                                                if (gold) {
+                                                    ctx.save()
+                                                    ctx.globalAlpha = 0.09
+                                                    ctx.lineWidth = 24 * unit
+                                                    ctx.stroke()
+                                                    ctx.globalAlpha = 0.16
+                                                    ctx.lineWidth = 17 * unit
+                                                    ctx.stroke()
+                                                    ctx.restore()
+                                                }
                                                 ctx.globalAlpha = 1
                                                 ctx.stroke()
                                             }
@@ -771,28 +976,30 @@ Flickable {
                                         anchors.centerIn: metricRing
                                         spacing: 1
                                         Text {
+                                            id: ringValue
                                             text: ringMetric.modelData.value === null
                                                   ? "—" : String(Math.round(Number(ringMetric.modelData.value)))
                                             color: page.theme.text
                                             font.family: "Segoe UI"
-                                            font.pixelSize: Math.max(16, Math.min(25, metricRing.width * 0.25))
+                                            font.pixelSize: devicePanel.gold ? Math.max(15, Math.min(36, metricArea.width * 0.047, Window.height * 0.033))
+                                                                             : Math.max(16, Math.min(25, metricRing.width * 0.25))
                                             font.weight: Font.Bold
                                         }
                                         Text {
                                             visible: ringMetric.modelData.value !== null
-                                            anchors.baseline: parent.bottom
+                                            anchors.baseline: devicePanel.gold ? ringValue.baseline : parent.bottom
                                             text: ringMetric.modelData.tone === "temperature" ? "°C" : "%"
                                             color: page.theme.textMuted
                                             font.family: "Segoe UI"
-                                            font.pixelSize: Math.max(9, Math.min(12, metricRing.width * 0.12))
+                                            font.pixelSize: devicePanel.gold ? ringValue.font.pixelSize * 0.52 : Math.max(9, Math.min(12, metricRing.width * 0.12))
                                             font.weight: Font.DemiBold
                                         }
                                     }
                                     Column {
                                         anchors.top: metricRing.bottom
-                                        anchors.topMargin: 6
+                                        anchors.topMargin: devicePanel.labelGap
                                         anchors.horizontalCenter: parent.horizontalCenter
-                                        spacing: 2
+                                        spacing: devicePanel.gold ? 4 : 2
                                         Text {
                                             anchors.horizontalCenter: parent.horizontalCenter
                                             text: ringMetric.modelData.label
@@ -819,72 +1026,97 @@ Flickable {
                             spacing: 0
 
                             Repeater {
-                                model: page.deviceMetrics
+                                model: page.deviceMetrics.length
                                 delegate: Item {
                                     id: minimalMetric
-                                    required property var modelData
+                                    required property int index
+                                    readonly property var modelData: page.deviceMetrics[index]
                                     width: parent.width / 4
                                     height: parent.height
 
                                     Rectangle {
-                                        visible: minimalMetric.x > 0
+                                        visible: !devicePanel.gold && minimalMetric.x > 0
                                         anchors.right: parent.right
                                         anchors.top: parent.top
                                         anchors.bottom: parent.bottom
                                         width: 1
                                         color: page.theme.border
                                     }
+                                    Canvas {
+                                        visible: devicePanel.gold && minimalMetric.index > 0
+                                        width: 1
+                                        height: parent.height
+                                        onVisibleChanged: if (visible) requestPaint()
+                                        onPaint: {
+                                            const ctx = getContext("2d")
+                                            ctx.reset()
+                                            ctx.fillStyle = String(page.theme.border)
+                                            for (let y = 0; y < height; y += 6)
+                                                ctx.fillRect(0, y, 1, 3)
+                                        }
+                                    }
                                     Column {
                                         anchors.fill: parent
-                                        anchors.leftMargin: 10
-                                        anchors.rightMargin: 10
-                                        anchors.topMargin: 3
-                                        anchors.bottomMargin: 3
-                                        spacing: 5
+                                        anchors.leftMargin: devicePanel.gold ? metricArea.width * 0.02 : 10
+                                        anchors.rightMargin: anchors.leftMargin
+                                        anchors.topMargin: devicePanel.gold ? Math.min(minimalMetric.height * 0.08, metricArea.width * 0.02) : 3
+                                        anchors.bottomMargin: anchors.topMargin
+                                        spacing: devicePanel.gold ? Math.max(0, (height - minimalLabel.height - minimalReading.height
+                                                                               - minimalState.height - minimalTrack.height) / 3) : 5
                                         Text {
+                                            id: minimalLabel
                                             text: minimalMetric.modelData.label
-                                            color: page.theme.textMuted
+                                            color: devicePanel.gold ? page.theme.text : page.theme.textMuted
                                             font.family: "Segoe UI"
-                                            font.pixelSize: 13
+                                            font.pixelSize: devicePanel.gold ? 14 : 13
                                         }
                                         Row {
+                                            id: minimalReading
                                             spacing: 2
                                             Text {
+                                                id: minimalValue
                                                 text: minimalMetric.modelData.value === null
                                                       ? "—" : String(Math.round(Number(minimalMetric.modelData.value)))
                                                 color: page.theme.text
                                                 font.family: "Segoe UI"
-                                                font.pixelSize: 32
+                                                font.pixelSize: devicePanel.gold ? Math.max(20, Math.min(42, metricArea.width * 0.06,
+                                                                                                    minimalMetric.height * 0.27)) : 32
                                                 font.weight: Font.Bold
                                             }
                                             Text {
                                                 visible: minimalMetric.modelData.value !== null
-                                                anchors.baseline: parent.bottom
-                                                text: minimalMetric.modelData.tone === "temperature" ? "°C" : "%"
+                                                anchors.baseline: devicePanel.gold ? minimalValue.baseline : parent.bottom
+                                                text: minimalMetric.modelData.tone === "temperature" ? (devicePanel.gold ? "°" : "°C") : "%"
                                                 color: page.theme.textMuted
                                                 font.family: "Segoe UI"
-                                                font.pixelSize: 12
+                                                font.pixelSize: devicePanel.gold ? minimalValue.font.pixelSize * 0.52 : 12
                                                 font.weight: Font.DemiBold
                                             }
                                         }
-                                        Item { width: 1; height: Math.max(2, parent.height - 76) }
+                                        Item { visible: !devicePanel.gold; width: 1; height: Math.max(2, parent.height - 76) }
                                         Text {
+                                            id: minimalState
                                             text: minimalMetric.modelData.state
                                             color: page.theme.textMuted
                                             font.family: "Segoe UI"
-                                            font.pixelSize: 12
+                                            font.pixelSize: devicePanel.gold ? Math.max(10, Math.min(14, metricArea.width * 0.027)) : 12
                                         }
                                         Rectangle {
+                                            id: minimalTrack
                                             width: parent.width
-                                            height: 7
-                                            radius: 4
-                                            color: page.theme.border
+                                            height: devicePanel.gold ? Math.max(4, Math.min(11, metricArea.width * 0.0125)) : 7
+                                            radius: devicePanel.gold ? height / 2 : 4
+                                            color: devicePanel.track
                                             Rectangle {
                                                 width: parent.width * Math.max(0, Math.min(100,
                                                        Number(minimalMetric.modelData.fill || 0))) / 100
                                                 height: parent.height
-                                                radius: 4
+                                                radius: parent.radius
                                                 color: page.deviceMetricTone(minimalMetric.modelData.tone)
+                                                Behavior on width {
+                                                    enabled: devicePanel.gold && minimalMetric.visible
+                                                    NumberAnimation { duration: 380; easing.type: Easing.OutCubic }
+                                                }
                                             }
                                         }
                                     }
@@ -897,14 +1129,16 @@ Flickable {
                             anchors.fill: parent
                             visible: page.deviceStyle === "precision"
                             columns: 2
-                            columnSpacing: 22
-                            rowSpacing: 8
+                            columnSpacing: devicePanel.gold ? width * 0.05 : 22
+                            rowSpacing: devicePanel.gold ? Math.max(10, Math.min(22, width * 0.018)) : 8
 
                             Repeater {
-                                model: page.deviceMetrics
+                                model: page.deviceMetrics.length
                                 delegate: Item {
                                     id: precisionMetric
-                                    required property var modelData
+                                    required property int index
+                                    readonly property var modelData: page.deviceMetrics[index]
+                                    readonly property color tone: page.deviceMetricTone(modelData.tone)
                                     readonly property int target: Math.round(
                                         Math.max(0, Math.min(100, Number(modelData.fill || 0))) / 100 * 16)
                                     width: (precisionGrid.width - precisionGrid.columnSpacing) / 2
@@ -919,7 +1153,7 @@ Flickable {
                                             text: precisionMetric.modelData.label
                                             color: page.theme.text
                                             font.family: "Segoe UI"
-                                            font.pixelSize: 13
+                                            font.pixelSize: devicePanel.gold ? 14 : 13
                                             font.weight: Font.Medium
                                         }
                                         Item { Layout.fillWidth: true }
@@ -927,16 +1161,30 @@ Flickable {
                                             text: precisionMetric.modelData.detail
                                             color: page.theme.textMuted
                                             font.family: "Segoe UI"
-                                            font.pixelSize: 11
+                                            font.pixelSize: devicePanel.gold ? 12 : 11
                                         }
                                     }
 
                                     Item {
+                                        id: ruler
                                         anchors.left: parent.left
                                         anchors.right: parent.right
+                                        anchors.leftMargin: devicePanel.gold ? parent.width * 0.13 : 0
+                                        anchors.rightMargin: anchors.leftMargin
                                         anchors.top: parent.top
                                         anchors.topMargin: 24
                                         anchors.bottom: parent.bottom
+                                        readonly property real tickWidth: devicePanel.gold ? Math.max(2, Math.min(5, metricArea.width * 0.0053))
+                                                                                            : (width - 16) / 17
+                                        property real pointerX: {
+                                            if (!devicePanel.gold) return precisionMetric.target / 16 * width
+                                            if (precisionMetric.modelData.value === null) return width / 2
+                                            return tickWidth / 2 + precisionMetric.target / 16 * (width - tickWidth)
+                                        }
+                                        Behavior on pointerX {
+                                            enabled: devicePanel.gold && precisionMetric.visible
+                                            NumberAnimation { duration: 380; easing.type: Easing.OutCubic }
+                                        }
 
                                         Row {
                                             id: precisionTicks
@@ -944,55 +1192,54 @@ Flickable {
                                             anchors.right: parent.right
                                             anchors.bottom: parent.bottom
                                             anchors.bottomMargin: 4
-                                            height: parent.height - 24
-                                            spacing: 1
+                                            height: parent.height - (devicePanel.gold ? 4 : 24)
+                                            spacing: devicePanel.gold ? (width - 17 * ruler.tickWidth) / 16 : 1
 
                                             Repeater {
                                                 model: 17
                                                 delegate: Rectangle {
                                                     required property int index
-                                                    width: (precisionTicks.width - 16) / 17
+                                                    width: ruler.tickWidth
                                                     height: precisionTicks.height
                                                             * (14 + Math.min(index, 16 - index) * 5) / 100
                                                     anchors.bottom: precisionTicks.bottom
-                                                    radius: 2
+                                                    radius: devicePanel.gold ? width / 2 : 2
                                                     color: Math.abs(index - precisionMetric.target) <= 1
                                                            && precisionMetric.modelData.value !== null
-                                                           ? page.deviceMetricTone(precisionMetric.modelData.tone)
-                                                           : page.theme.border
+                                                           ? precisionMetric.tone : devicePanel.track
                                                 }
                                             }
                                         }
                                         Rectangle {
-                                            x: precisionMetric.target / 16 * precisionTicks.width
+                                            visible: !devicePanel.gold || precisionMetric.modelData.value !== null
+                                            x: ruler.pointerX - (devicePanel.gold ? width / 2 : 0)
                                             anchors.top: parent.top
                                             anchors.bottom: parent.bottom
-                                            width: 1
-                                            color: precisionMetric.modelData.value === null
-                                                   ? page.theme.borderStrong
-                                                   : page.deviceMetricTone(precisionMetric.modelData.tone)
+                                            width: devicePanel.gold ? Math.max(1, Math.min(5, metricArea.width * 0.005)) : 1
+                                            radius: devicePanel.gold ? width / 2 : 0
+                                            color: precisionMetric.modelData.value === null ? page.theme.borderStrong : precisionMetric.tone
                                         }
                                         Rectangle {
-                                            x: Math.max(0, Math.min(parent.width - width,
-                                                precisionMetric.target / 16 * precisionTicks.width - width / 2))
+                                            x: devicePanel.gold ? ruler.pointerX - width / 2
+                                                               : Math.max(0, Math.min(parent.width - width, ruler.pointerX - width / 2))
                                             y: 0
-                                            width: precisionReading.implicitWidth + 12
-                                            height: 21
-                                            radius: 11
+                                            width: precisionReading.implicitWidth + (devicePanel.gold ? precisionReading.font.pixelSize * 1.16 : 12)
+                                            height: devicePanel.gold ? precisionReading.implicitHeight + 3 : 21
+                                            radius: devicePanel.gold ? height / 2 : 11
                                             color: precisionMetric.modelData.value === null
-                                                   ? page.theme.field
-                                                   : page.deviceMetricTone(precisionMetric.modelData.tone)
+                                                   ? (devicePanel.gold ? devicePanel.track : page.theme.field) : precisionMetric.tone
                                             Text {
                                                 id: precisionReading
                                                 anchors.centerIn: parent
                                                 text: precisionMetric.modelData.value === null
                                                       ? "—"
                                                       : String(Math.round(Number(precisionMetric.modelData.value)))
-                                                        + (precisionMetric.modelData.tone === "temperature" ? "°C" : "%")
+                                                        + (precisionMetric.modelData.tone === "temperature" ? (devicePanel.gold ? "°" : "°C") : "%")
                                                 color: precisionMetric.modelData.value === null
                                                        ? page.theme.textMuted : page.theme.accentText
                                                 font.family: "Segoe UI"
-                                                font.pixelSize: 11
+                                                font.pixelSize: devicePanel.gold ? Math.max(9, Math.min(23, metricArea.width * 0.028,
+                                                                                                   precisionMetric.height * 0.25)) : 11
                                                 font.weight: Font.Bold
                                             }
                                         }
@@ -1004,14 +1251,14 @@ Flickable {
                         ColumnLayout {
                             anchors.fill: parent
                             visible: page.deviceStyle === "bars"
-                            spacing: 5
+                            spacing: devicePanel.gold ? 10 : 5
 
                             Text {
                                 Layout.fillWidth: true
                                 text: "显存 " + page.deviceVramAmount
                                 color: page.theme.text
                                 font.family: "Segoe UI"
-                                font.pixelSize: 19
+                                font.pixelSize: devicePanel.gold ? Math.max(18, Math.min(30, metricArea.width * 0.04)) : 19
                                 font.weight: Font.DemiBold
                                 elide: Text.ElideRight
                             }
@@ -1019,7 +1266,7 @@ Flickable {
                                 id: capacityChart
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
-                                spacing: 7
+                                spacing: devicePanel.gold ? metricArea.width * 0.015 : 7
                                 readonly property var heights: [22, 31, 35, 49, 59, 68, 78, 90, 100]
                                 readonly property int litCount: {
                                     const metric = page.deviceMetrics[2]
@@ -1041,9 +1288,18 @@ Flickable {
                                             anchors.right: parent.right
                                             anchors.bottom: parent.bottom
                                             height: capacityBar.height * Number(capacityBar.modelData) / 100
-                                            radius: 5
+                                            radius: devicePanel.gold ? 6 : 5
                                             color: capacityBar.index < capacityChart.litCount
-                                                   ? page.theme.highlight : page.theme.border
+                                                   ? page.theme.highlight : devicePanel.track
+                                            Rectangle {
+                                                visible: devicePanel.gold && capacityBar.index < capacityChart.litCount
+                                                anchors.fill: parent
+                                                radius: parent.radius
+                                                gradient: Gradient {
+                                                    GradientStop { position: 0; color: page.theme.highlight }
+                                                    GradientStop { position: 1; color: page.theme.accent }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1054,7 +1310,7 @@ Flickable {
                                     text: "显存占用数据"
                                     color: page.theme.textMuted
                                     font.family: "Segoe UI"
-                                    font.pixelSize: 12
+                                    font.pixelSize: devicePanel.gold ? 14 : 12
                                 }
                                 Item { Layout.fillWidth: true }
                                 Text {
@@ -1069,60 +1325,104 @@ Flickable {
                         }
 
                         ColumnLayout {
+                            id: energyRows
                             anchors.fill: parent
                             visible: page.deviceStyle === "energy"
-                            spacing: 6
+                            spacing: devicePanel.gold ? Math.min(height * 0.06, width * 0.016) : 6
+                            readonly property real rowHeight: (height - 3 * spacing) / 4
+                            readonly property int arrowHeight: Math.max(2, Math.min(9, width * 0.0095, rowHeight * 0.20))
 
                             Repeater {
-                                model: page.deviceMetrics
+                                model: page.deviceMetrics.length
                                 delegate: RowLayout {
                                     id: energyMetric
-                                    required property var modelData
+                                    required property int index
+                                    readonly property var modelData: page.deviceMetrics[index]
+                                    readonly property color tone: page.deviceMetricTone(modelData.tone)
                                     readonly property int activeCells: Number(modelData.fill || 0) > 0
                                                                     ? Math.max(1, Math.round(Number(modelData.fill || 0) / 10))
                                                                     : 0
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
-                                    spacing: 8
+                                    spacing: devicePanel.gold ? metricArea.width * 0.026 : 8
 
                                     Text {
-                                        Layout.preferredWidth: 32
+                                        Layout.preferredWidth: devicePanel.gold ? Math.max(32, metricArea.width * 0.10) : 32
                                         text: energyMetric.modelData.label
-                                        color: page.theme.textMuted
+                                        color: devicePanel.gold ? page.theme.text : page.theme.textMuted
                                         font.family: "Segoe UI"
-                                        font.pixelSize: 12
+                                        font.pixelSize: devicePanel.gold ? 14 : 12
                                     }
-                                    RowLayout {
+                                    Rectangle {
+                                        id: energyTrack
                                         Layout.fillWidth: true
-                                        Layout.fillHeight: true
-                                        spacing: 3
+                                        Layout.preferredHeight: devicePanel.gold ? Math.max(13, Math.min(27, metricArea.width * 0.03,
+                                                                                                       energyRows.rowHeight - 2 * energyRows.arrowHeight - 4)) : 17
+                                        radius: height / 2
+                                        color: devicePanel.gold ? "#1d1f25" : "transparent"
+                                        border.width: devicePanel.gold ? 1 : 0
+                                        border.color: page.theme.border
 
-                                        Repeater {
-                                            model: 10
-                                            delegate: Rectangle {
-                                                required property int index
-                                                Layout.fillWidth: true
-                                                Layout.preferredHeight: 17
-                                                radius: 4
-                                                color: index < energyMetric.activeCells
-                                                       ? page.deviceMetricTone(energyMetric.modelData.tone)
-                                                       : page.theme.border
-                                                border.color: index === energyMetric.activeCells - 1
-                                                              && energyMetric.activeCells > 0
-                                                              ? page.theme.highlight : "transparent"
-                                                border.width: 1
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            anchors.margins: devicePanel.gold ? Math.min(parent.height * 0.28, metricArea.width * 0.007 + 1) : 0
+                                            spacing: devicePanel.gold ? metricArea.width * 0.0065 : 3
+
+                                            Repeater {
+                                                model: 10
+                                                delegate: Rectangle {
+                                                    required property int index
+                                                    readonly property bool leading: index === energyMetric.activeCells - 1
+                                                    Layout.fillWidth: true
+                                                    Layout.fillHeight: true
+                                                    radius: devicePanel.gold ? height / 2 : 4
+                                                    color: {
+                                                        if (index >= energyMetric.activeCells) return devicePanel.track
+                                                        if (leading || !devicePanel.gold) return energyMetric.tone
+                                                        return Qt.tint(devicePanel.track, Qt.alpha(energyMetric.tone, 0.62))
+                                                    }
+                                                    border.color: leading ? page.theme.highlight : "transparent"
+                                                    border.width: devicePanel.gold ? 0 : 1
+                                                }
+                                            }
+                                        }
+                                        Canvas {
+                                            visible: devicePanel.gold && energyMetric.modelData.value !== null
+                                            readonly property color tone: energyMetric.tone
+                                            width: 2 * energyRows.arrowHeight
+                                            height: energyTrack.height + width + 4
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            x: parent.width * Math.max(3, Math.min(97, energyMetric.modelData.fill)) / 100 - width / 2
+                                            Behavior on x {
+                                                enabled: devicePanel.gold && energyMetric.visible
+                                                NumberAnimation { duration: 380; easing.type: Easing.OutCubic }
+                                            }
+                                            onVisibleChanged: if (visible) requestPaint()
+                                            onToneChanged: requestPaint()
+                                            onPaint: {
+                                                const ctx = getContext("2d")
+                                                ctx.reset()
+                                                ctx.fillStyle = String(tone)
+                                                ctx.beginPath()
+                                                ctx.moveTo(0, 0)
+                                                ctx.lineTo(width, 0)
+                                                ctx.lineTo(width / 2, width / 2)
+                                                ctx.moveTo(0, height)
+                                                ctx.lineTo(width, height)
+                                                ctx.lineTo(width / 2, height - width / 2)
+                                                ctx.fill()
                                             }
                                         }
                                     }
                                     Text {
-                                        Layout.preferredWidth: 46
+                                        Layout.preferredWidth: devicePanel.gold ? Math.max(46, metricArea.width * 0.10) : 46
                                         horizontalAlignment: Text.AlignRight
                                         text: energyMetric.modelData.value === null
                                               ? "—" : String(Math.round(Number(energyMetric.modelData.value)))
                                                 + (energyMetric.modelData.tone === "temperature" ? "°C" : "%")
                                         color: page.theme.text
                                         font.family: "Segoe UI"
-                                        font.pixelSize: 13
+                                        font.pixelSize: devicePanel.gold ? Math.max(12, Math.min(19, metricArea.width * 0.03)) : 13
                                         font.weight: Font.Bold
                                     }
                                 }
@@ -1135,7 +1435,7 @@ Flickable {
             Rectangle {
                 Layout.fillWidth: true
                 Layout.preferredWidth: 100
-                Layout.preferredHeight: 206
+                Layout.preferredHeight: devicePanel.panelHeight
                 radius: 16
                 color: page.theme.surface
                 border.color: page.theme.border
@@ -1258,6 +1558,7 @@ Flickable {
         }
 
         ColumnLayout {
+            id: folderSection
             Layout.fillWidth: true
             Layout.leftMargin: 22
             Layout.rightMargin: 22
@@ -1295,7 +1596,7 @@ Flickable {
                         required property var modelData
                         objectName: "folder_" + modelData.folder
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 84
+                        Layout.preferredHeight: page.theme.isGold ? Math.max(70, Math.min(84, page.height * 0.1)) : 84
                         radius: 14
                         color: folderMouse.containsMouse ? page.theme.field : page.theme.surface
                         border.color: folderMouse.containsMouse ? page.theme.borderStrong : page.theme.border
@@ -1303,12 +1604,24 @@ Flickable {
                         enabled: !!page.environment
                         opacity: enabled ? 1 : 0.48
 
+                        GlassSheen {
+                            visible: page.theme.isGold
+                            radius: folderCard.radius
+                            opacity: folderMouse.pressed ? 0.1 : folderMouse.containsMouse ? 0.32 : 0.19
+                        }
                         Row {
                             anchors.verticalCenter: parent.verticalCenter
                             anchors.left: parent.left
                             anchors.leftMargin: 18
-                            spacing: 13
+                            spacing: page.theme.isGold ? 10 : 13
+                            FolderIcon {
+                                visible: page.theme.isGold
+                                theme: page.theme
+                                folder: folderCard.modelData.folder
+                                opening: visible && folderMouse.containsMouse && !folderMouse.pressed ? 1 : 0
+                            }
                             Rectangle {
+                                visible: !page.theme.isGold
                                 width: 38
                                 height: 30
                                 radius: 7
@@ -1338,6 +1651,11 @@ Flickable {
                             color: folderMouse.containsMouse ? page.theme.accent : page.theme.textMuted
                             font.family: "Segoe UI Symbol"
                             font.pixelSize: 16
+                            transform: Translate {
+                                x: page.theme.isGold && folderMouse.containsMouse ? 2 : 0
+                                y: -x
+                                Behavior on x { NumberAnimation { duration: 250; easing.type: Easing.OutCubic } }
+                            }
                         }
                         MouseArea {
                             id: folderMouse
@@ -1545,33 +1863,42 @@ Flickable {
 
     Popup {
         id: deviceStyleMenu
-        parent: devicePanel
-        x: Math.max(0, devicePanel.width - width)
-        y: 42
-        width: 174
+        parent: devicePanel.gold ? deviceStyleButton : devicePanel
+        x: devicePanel.gold ? deviceStyleButton.width - width : Math.max(0, devicePanel.width - width)
+        y: devicePanel.gold ? deviceStyleButton.height + 6 : 42
+        width: devicePanel.gold ? 148 : 174
         padding: 6
+        focus: devicePanel.gold
         visible: page.deviceStyleMenuOpen
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
         onClosed: page.deviceStyleMenuOpen = false
+        enter: Transition {
+            enabled: devicePanel.gold
+            NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 200; easing.type: Easing.OutCubic }
+            NumberAnimation { property: "scale"; from: 0.96; to: 1; duration: 200; easing.type: Easing.OutCubic }
+        }
         background: Rectangle {
-            radius: 10
+            radius: devicePanel.gold ? 12 : 10
             color: page.theme.field
-            border.color: page.theme.borderStrong
+            border.color: devicePanel.gold ? page.theme.border : page.theme.borderStrong
             border.width: 1
         }
         contentItem: Column {
-            spacing: 3
+            spacing: devicePanel.gold ? 0 : 3
             Repeater {
                 model: page.deviceStyles
                 delegate: Rectangle {
                     id: deviceStyleRow
                     required property var modelData
+                    activeFocusOnTab: devicePanel.gold
+                    Keys.onReturnPressed: page.setDeviceStyle(String(modelData.key))
+                    Keys.onSpacePressed: page.setDeviceStyle(String(modelData.key))
                     width: deviceStyleMenu.width - 12
-                    height: 38
+                    height: devicePanel.gold ? 35 : 38
                     radius: 7
-                    color: deviceStyleRow.modelData.key === page.deviceStyle
+                    color: !devicePanel.gold && deviceStyleRow.modelData.key === page.deviceStyle
                            ? page.theme.accentSoft
-                           : deviceStyleMouseRow.containsMouse ? page.theme.hover : "transparent"
+                           : deviceStyleMouseRow.containsMouse || activeFocus ? page.theme.hover : "transparent"
 
                     Text {
                         anchors.left: parent.left
@@ -1581,7 +1908,7 @@ Flickable {
                         color: deviceStyleRow.modelData.key === page.deviceStyle
                                ? page.theme.accent : page.theme.text
                         font.family: "Segoe UI"
-                        font.pixelSize: 12
+                        font.pixelSize: devicePanel.gold ? 13 : 12
                     }
                     Text {
                         visible: deviceStyleRow.modelData.key === page.deviceStyle

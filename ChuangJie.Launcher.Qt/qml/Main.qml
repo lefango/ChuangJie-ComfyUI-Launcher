@@ -22,6 +22,8 @@ ApplicationWindow {
     property string currentRoute: "home"
     property var canvasHostObject: null
     property bool navigationExpanded: true
+    readonly property bool narrowWindow: width <= 1050
+    onNarrowWindowChanged: navigationExpanded = !narrowWindow
     property string toastText: ""
     property bool toastError: false
     property int toastToken: 0
@@ -297,13 +299,13 @@ ApplicationWindow {
 
         NavRail {
             id: navigationRail
-            width: launcherWindow.navigationExpanded ? Math.max(190, Math.min(244, launcherWindow.width * 0.156)) : 72
+            width: expanded ? Math.max(190, Math.min(244, launcherWindow.width * 0.156)) : 72
             height: parent.height
             theme: appTheme
             environmentName: launcherWindow.adapter.environmentName
             backendLabel: launcherWindow.adapter.backendLabel
-            currentPage: launcherWindow.currentRoute
-            expanded: launcherWindow.navigationExpanded
+            currentPage: appTheme.isGold ? launcherWindow.groupRoute(launcherWindow.currentRoute) : launcherWindow.currentRoute
+            expanded: !appTheme.isGold || launcherWindow.navigationExpanded
             appVersion: launcherWindow.resolvedAppVersion
             onNavigate: function(targetPage) { launcherWindow.navigateTo(targetPage) }
         }
@@ -329,27 +331,30 @@ ApplicationWindow {
                         anchors.rightMargin: 10
                         spacing: 14
 
-                        Item {
+                        Button {
+                            id: navToggle
+                            objectName: "navigationToggle"
                             Layout.preferredWidth: 32
                             Layout.preferredHeight: 32
-                            visible: !launcherWindow.navigationExpanded
-                            Rectangle {
-                                anchors.fill: parent
+                            visible: appTheme.isGold
+                            padding: 0
+                            text: navigationRail.expanded ? "收起导航" : "展开导航"
+                            onClicked: launcherWindow.navigationExpanded = !launcherWindow.navigationExpanded
+                            HoverHandler { cursorShape: Qt.PointingHandCursor }
+                            background: Rectangle {
                                 radius: 7
-                                color: navToggleArea.containsMouse ? appTheme.hover : "transparent"
-                                Text {
+                                color: navToggle.hovered ? appTheme.hover : "transparent"
+                                border.width: navToggle.visualFocus ? 2 : 0
+                                border.color: appTheme.focusRing
+                            }
+                            contentItem: Item {
+                                Image {
                                     anchors.centerIn: parent
-                                    text: "☰"
-                                    color: appTheme.textMuted
-                                    font.family: "Segoe UI Symbol"
-                                    font.pixelSize: 18
-                                }
-                                MouseArea {
-                                    id: navToggleArea
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: launcherWindow.navigationExpanded = !launcherWindow.navigationExpanded
+                                    width: 19
+                                    height: 19
+                                    sourceSize.width: 38
+                                    sourceSize.height: 38
+                                    source: visible ? navigationRail.iconSource("panel", navToggle.hovered ? appTheme.text : appTheme.textMuted) : ""
                                 }
                             }
                         }

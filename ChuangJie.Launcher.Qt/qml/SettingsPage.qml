@@ -430,6 +430,7 @@ Item {
                                         font.weight: Font.DemiBold
                                     }
                                     Text {
+                                        Layout.fillWidth: page.theme.isGold
                                         text: "切换启动器界面配色"
                                         color: page.theme.textMuted
                                         font.family: "Segoe UI"

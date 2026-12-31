@@ -1447,7 +1447,43 @@ Item {
                 Canvas {
                     id: gridCanvas
                     anchors.fill: parent
+                    antialiasing: page.theme.isGold
                     readonly property color accent: page.theme.accent
+
+                    function drawDotLayer(context, spacing, opacity) {
+                        const offsetX = page.cameraX % spacing
+                        const offsetY = page.cameraY % spacing
+                        context.globalAlpha = opacity
+                        context.beginPath()
+                        for (let y = offsetY; y <= height + 1; y += spacing) {
+                            for (let x = offsetX; x <= width + 1; x += spacing)
+                                context.ellipse(x - 1, y - 1, 2, 2)
+                        }
+                        context.fill()
+                    }
+
+                    function drawDots(context) {
+                        if (width < 36 || height < 36) return
+                        context.beginPath()
+                        context.roundedRect(0, 0, width, height, 18, 18)
+                        context.fillStyle = page.theme.surface
+                        context.fill()
+                        context.clip()
+
+                        const ink = context.createRadialGradient(width / 2, height / 2, 0,
+                                                                 width / 2, height / 2, Math.max(width, height) * 0.6)
+                        ink.addColorStop(0, Qt.alpha(page.theme.text, 0.27))
+                        ink.addColorStop(1, Qt.alpha(page.theme.text, 0.10))
+                        context.fillStyle = ink
+
+                        // Fade between aligned scales so zooming out never crowds the dots together.
+                        let spacing = 22 * page.cameraZoom
+                        while (spacing < 14) spacing *= 2
+                        while (spacing >= 28) spacing /= 2
+                        const detail = Math.min(1, (spacing - 14) / 4)
+                        if (detail < 1) drawDotLayer(context, spacing * 2, 1 - detail)
+                        drawDotLayer(context, spacing, detail)
+                    }
 
                     function drawGrid(context, spacing, lineWidth, opacity) {
                         const offsetX = ((page.cameraX % spacing) + spacing) % spacing
@@ -1463,6 +1499,10 @@ Item {
                         const context = getContext("2d")
                         context.reset()
                         context.clearRect(0, 0, width, height)
+                        if (page.theme.isGold) {
+                            drawDots(context)
+                            return
+                        }
                         const spacing = 30 * page.cameraZoom
                         drawGrid(context, spacing, 0.7, 0.13)
                         drawGrid(context, spacing * 4, 0.8, 0.22)
@@ -1514,9 +1554,9 @@ Item {
                     anchors.bottomMargin: 20
                     width: controls.implicitWidth + 18
                     height: 38
-                    radius: 9
-                    color: page.theme.surface
-                    border.color: page.theme.border
+                    radius: page.theme.isGold ? 13 : 9
+                    color: page.theme.isGold ? Qt.alpha(page.theme.surface, 0.84) : page.theme.surface
+                    border.color: page.theme.isGold ? Qt.alpha(page.theme.highlight, 0.24) : page.theme.border
                     border.width: 1
 
                     RowLayout {
@@ -1528,6 +1568,7 @@ Item {
                             compact: true
                             tone: "ghost"
                             text: "−"
+                            Layout.preferredWidth: page.theme.isGold ? 34 : implicitWidth
                             Accessible.name: "缩小"
                             onClicked: page.zoomAt(0.8, infiniteViewport.width / 2, infiniteViewport.height / 2)
                         }
@@ -1544,6 +1585,7 @@ Item {
                             compact: true
                             tone: "ghost"
                             text: "+"
+                            Layout.preferredWidth: page.theme.isGold ? 34 : implicitWidth
                             Accessible.name: "放大"
                             onClicked: page.zoomAt(1.25, infiniteViewport.width / 2, infiniteViewport.height / 2)
                         }
@@ -1557,6 +1599,7 @@ Item {
                 }
 
                 Rectangle {
+                    visible: !page.theme.isGold
                     anchors.left: parent.left
                     anchors.top: parent.top
                     anchors.leftMargin: 20
