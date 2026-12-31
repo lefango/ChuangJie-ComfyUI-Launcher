@@ -235,6 +235,14 @@ void testPlanArgumentsAndPreparation()
     auto savedPlan = cj::launch_control::invoke(QStringLiteral("launch.plan"), savedRequest);
     CHECK(savedPlan.value(QStringLiteral("attention")).toObject()
               .value(QStringLiteral("overlayApplied")).toBool());
+    CHECK(!arguments.contains(QStringLiteral("-c")));
+    const QString pathFile = QFileInfo(python).dir().filePath(QStringLiteral("python313._pth"));
+    CHECK(writeFile(pathFile, "python313.zip\n.\nimport site\n"));
+    const auto embeddedPlan = cj::launch_control::invoke(QStringLiteral("launch.plan"), savedRequest);
+    const auto embeddedArgs = embeddedPlan.value(QStringLiteral("command")).toObject()
+        .value(QStringLiteral("arguments")).toVariant().toStringList();
+    CHECK(embeddedArgs.value(1) == QStringLiteral("-c"));
+    CHECK(embeddedArgs.mid(3) == arguments.mid(1));
     auto staleSage = savedSage;
     staleSage.insert(QStringLiteral("PythonPath"), QDir(root).filePath(QStringLiteral("old/python.exe")));
     savedProfile.insert(QStringLiteral("SageAttention"), staleSage);
@@ -243,6 +251,8 @@ void testPlanArgumentsAndPreparation()
     CHECK(savedPlan.value(QStringLiteral("ok")).toBool());
     CHECK(!savedPlan.value(QStringLiteral("attention")).toObject()
                .value(QStringLiteral("overlayApplied")).toBool());
+    CHECK(!savedPlan.value(QStringLiteral("command")).toObject()
+        .value(QStringLiteral("arguments")).toArray().contains(QStringLiteral("-c")));
     CHECK(plan.value(QStringLiteral("readyTimeoutMs")).toInt() == 1234);
     CHECK(plan.value(QStringLiteral("lora")).toObject()
               .value(QStringLiteral("lockPath")).toString()

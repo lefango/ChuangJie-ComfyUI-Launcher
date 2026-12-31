@@ -153,6 +153,16 @@ Type: dirifempty; Name: "{app}\app\runtimes\win-x64"
 Type: dirifempty; Name: "{app}\app\runtimes"
 
 [UninstallDelete]
+; 0.9.2 已创建的程序子目录不会记为本次安装新建的目录。仅在为空时逐层移除。
+Type: dirifempty; Name: "{app}\app\comfy_nodes\ComfyUI-ChuangJie-Material-Image\locales\zh"
+Type: dirifempty; Name: "{app}\app\comfy_nodes\ComfyUI-ChuangJie-Material-Image\locales"
+Type: dirifempty; Name: "{app}\app\comfy_nodes\ComfyUI-ChuangJie-Material-Image"
+Type: dirifempty; Name: "{app}\app\comfy_nodes"
+Type: dirifempty; Name: "{app}\app\bridge"
+Type: dirifempty; Name: "{app}\app\dependencies"
+Type: dirifempty; Name: "{app}\app\licenses"
+Type: dirifempty; Name: "{app}\app\share"
+Type: dirifempty; Name: "{app}\app\tls"
 Type: dirifempty; Name: "{app}\app"
 Type: dirifempty; Name: "{app}\data"
 Type: dirifempty; Name: "{app}\extensions"

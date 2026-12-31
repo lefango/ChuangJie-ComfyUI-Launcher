@@ -135,7 +135,7 @@ function Assert-InstalledPayload {
     }
     $entry = Join-Path $install 'app/创界ComfyUI启动器.exe'
     $exeFiles = @(Get-ChildItem -LiteralPath (Join-Path $install 'app') -Recurse -File -Filter '*.exe' |
-        Where-Object { $_.Name -notin @('ChuangJie.Launcher.ExtensionHost.exe', 'ChuangJie.Launcher.ShareProtector.exe', 'cloudflared.exe', 'MicrosoftEdgeWebView2Setup.exe', 'unins000.exe', 'createdump.exe') })
+        Where-Object { $_.Name -notin @('ChuangJie.Launcher.ExtensionHost.exe', 'ChuangJie.Launcher.ShareProtector.exe', 'cloudflared.exe', 'MicrosoftEdgeWebView2Setup.exe', 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe', 'unins000.exe', 'createdump.exe') })
     if ($exeFiles.Count -ne 1 -or $exeFiles[0].FullName -ne $entry) {
         throw "${Phase}：安装后出现多份宿主入口：$($exeFiles.FullName -join ', ')"
     }

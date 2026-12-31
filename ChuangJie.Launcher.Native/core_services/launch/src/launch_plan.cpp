@@ -913,7 +913,7 @@ QJsonObject buildPlan(const QJsonObject& request, bool prepareFiles)
         };
     }
 
-    const QStringList arguments = buildArguments(profile.launch);
+    QStringList arguments = buildArguments(profile.launch);
     const bool requiresSageAttention = arguments.contains(QStringLiteral("--use-sage-attention"));
 
     // Managed process paths and environment.
@@ -1079,6 +1079,17 @@ QJsonObject buildPlan(const QJsonObject& request, bool prepareFiles)
     for (auto it = userEnvironment.constBegin(); it != userEnvironment.constEnd(); ++it) {
         if (it.value().isNull()) removeEnv(it.key());
         else setEnv(it.key(), it.value().toString());
+    }
+    // Windows embedded Python ignores PYTHONPATH when a ._pth file is present.
+    // Expose the verified overlay only to this process and keep ComfyUI's argv.
+    if (sageOverlayApplied && environment.value(QStringLiteral("PYTHONPATH")) == sageOverlayPath
+        && !QFileInfo(profile.pythonPath).dir().entryList({QStringLiteral("python*._pth")}, QDir::Files).isEmpty()) {
+        arguments.insert(1, QStringLiteral("-c"));
+        arguments.insert(2, QStringLiteral(
+            "import os, runpy, sys\n"
+            "sys.path[:0] = [os.environ['PYTHONPATH'], os.getcwd()]\n"
+            "del sys.argv[0]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')"));
     }
     const auto setDefaultEnv = [&environment, &setEnv](const QString& name, const QString& value) {
         if (!environment.contains(name)) setEnv(name, value);
