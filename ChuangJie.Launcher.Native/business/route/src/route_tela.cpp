@@ -195,8 +195,8 @@ TelaRuntime& ensureTela(Impl& impl, const cj::native::BusinessContext& context)
         impl.tela = std::make_unique<TelaRuntime>(root, modelsRoot);
     }
     if (!impl.tela->recovered) {
-        impl.tela->recovered = true;
         const cj::tela::TelaError error = impl.tela->service.recoverInterruptedJobs();
+        impl.tela->recovered = error.ok;
         if (!error.ok && context.log)
             context.log(QStringLiteral("Tela 恢复中断任务失败：") + error.message);
     }

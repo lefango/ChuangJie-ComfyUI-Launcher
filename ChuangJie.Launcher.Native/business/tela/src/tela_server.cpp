@@ -22,21 +22,16 @@ namespace cj::tela {
 
 namespace {
 
-class JobLock final {
-public:
-    explicit JobLock(const QString& path)
-        : lock_(path)
-    {
-        lock_.setStaleLockTime(10'000);
-        locked_ = lock_.tryLock(2000);
-    }
-
-    bool locked() const { return locked_; }
-
-private:
-    QLockFile lock_;
-    bool locked_ = false;
-};
+TelaError lockHistory(QLockFile& lock, const QString& storagePath)
+{
+    if (auto error = TelaPathPolicy::ensureDirectory(QFileInfo(storagePath).absolutePath()); !error.ok)
+        return error;
+    lock.setStaleLockTime(10'000);
+    if (!lock.tryLock(2000))
+        return failure(QStringLiteral("history_busy"),
+                       QStringLiteral("Tela 任务历史正被另一项操作占用。"));
+    return {};
+}
 
 } // namespace
 
@@ -264,10 +259,9 @@ TelaError TelaJobStore::load(QVector<TelaJobRecord>* records) const
 {
     if (records == nullptr)
         return failure(QStringLiteral("invalid_argument"), QStringLiteral("Tela 任务输出为空。"));
-    JobLock lock(storagePath_ + QStringLiteral(".lock"));
-    if (!lock.locked())
-        return failure(QStringLiteral("history_busy"),
-            QStringLiteral("Tela 任务历史正被另一项操作占用。"));
+    QLockFile lock(storagePath_ + QStringLiteral(".lock"));
+    if (auto error = lockHistory(lock, storagePath_); !error.ok)
+        return error;
     QJsonObject root;
     bool exists = false;
     if (auto error = readDocument(&root, &exists); !error.ok)
@@ -289,10 +283,9 @@ TelaError TelaJobStore::upsert(const TelaJobRecord& record) const
 {
     if (record.job.id.isEmpty())
         return failure(QStringLiteral("invalid_job_id"), QStringLiteral("Tela 任务 ID 无效。"));
-    JobLock lock(storagePath_ + QStringLiteral(".lock"));
-    if (!lock.locked())
-        return failure(QStringLiteral("history_busy"),
-            QStringLiteral("Tela 任务历史正被另一项操作占用。"));
+    QLockFile lock(storagePath_ + QStringLiteral(".lock"));
+    if (auto error = lockHistory(lock, storagePath_); !error.ok)
+        return error;
     QJsonObject root;
     bool exists = false;
     if (auto error = readDocument(&root, &exists); !error.ok)
@@ -331,10 +324,9 @@ TelaError TelaJobStore::remove(const QString& id) const
 {
     if (id.isEmpty())
         return failure(QStringLiteral("invalid_job_id"), QStringLiteral("Tela 任务 ID 无效。"));
-    JobLock lock(storagePath_ + QStringLiteral(".lock"));
-    if (!lock.locked())
-        return failure(QStringLiteral("history_busy"),
-            QStringLiteral("Tela 任务历史正被另一项操作占用。"));
+    QLockFile lock(storagePath_ + QStringLiteral(".lock"));
+    if (auto error = lockHistory(lock, storagePath_); !error.ok)
+        return error;
     QJsonObject root;
     bool exists = false;
     if (auto error = readDocument(&root, &exists); !error.ok)
@@ -352,10 +344,9 @@ TelaError TelaJobStore::remove(const QString& id) const
 
 TelaError TelaJobStore::recoverInterrupted(const QString& reason) const
 {
-    JobLock lock(storagePath_ + QStringLiteral(".lock"));
-    if (!lock.locked())
-        return failure(QStringLiteral("history_busy"),
-            QStringLiteral("Tela 任务历史正被另一项操作占用。"));
+    QLockFile lock(storagePath_ + QStringLiteral(".lock"));
+    if (auto error = lockHistory(lock, storagePath_); !error.ok)
+        return error;
     QJsonObject root;
     bool exists = false;
     if (auto error = readDocument(&root, &exists); !error.ok)

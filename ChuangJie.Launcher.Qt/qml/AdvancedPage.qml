@@ -481,7 +481,7 @@ Item {
                     theme: page.theme
                     adapter: page.adapter
                     launcherState: page.launcherState
-                    value: page.launcherState.launch.extraArguments
+                    value: normalizedValue(page.launcherState.launch.extraArguments)
                     placeholder: "--xformers\n--preview-method\nlatent2rgb"
                     label: "额外启动参数"
                     settingName: "extraArguments"

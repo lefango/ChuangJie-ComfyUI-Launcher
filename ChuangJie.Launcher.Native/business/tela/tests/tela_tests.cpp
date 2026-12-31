@@ -949,8 +949,11 @@ void serviceLifecycleAndFavorite()
 void jobRecovery()
 {
     auto temp = fixtureDirectory(QStringLiteral("jobs"));
-    const QString path = QDir(temp->path()).filePath(QStringLiteral("jobs.json"));
+    const QString path = QDir(temp->path()).filePath(QStringLiteral("tela/jobs.json"));
     TelaJobStore store(path);
+    require(store.recoverInterrupted(QStringLiteral("interrupted")).ok,
+            QStringLiteral("job recovery before the first Tela installation"));
+    require(!QFileInfo::exists(path), QStringLiteral("empty history remains unwritten"));
     TelaJobRecord record;
     record.job.id = QStringLiteral("job-1");
     record.job.status = TelaJobStatus::InProgress;
