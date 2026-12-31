@@ -211,6 +211,7 @@ void testPolicy()
     AiProviderConfig previous;
     previous.id = QStringLiteral("a");
     previous.apiKey = QStringLiteral("secret");
+    previous.apiBase = QStringLiteral("https://api.example.com");
     previous.enabled = true;
     AiProviderConfig materialized;
     require(AiPolicy::materialize(QJsonObject{{QStringLiteral("id"), QStringLiteral("a")},
@@ -243,6 +244,25 @@ void testPolicy()
     require(AiPolicy::merge(existing,
         {QJsonObject{{QStringLiteral("id"), QStringLiteral("a")}, {QStringLiteral("apiKey"), QString()}}},
         QString(), &merged).ok && merged.configs.first().apiKey.isEmpty(), QStringLiteral("empty clears key"));
+    require(!AiPolicy::merge(existing,
+        {QJsonObject{{QStringLiteral("id"), QStringLiteral("a")},
+            {QStringLiteral("apiBase"), QStringLiteral("https://other.example.com")},
+            {QStringLiteral("model"), QStringLiteral("fixture")}}},
+        QString(), &merged).ok, QStringLiteral("missing key cannot move to another endpoint"));
+    require(AiPolicy::merge(existing,
+        {QJsonObject{{QStringLiteral("id"), QStringLiteral("a")},
+            {QStringLiteral("apiBase"), QStringLiteral("https://api.example.com/other")},
+            {QStringLiteral("model"), QStringLiteral("fixture")},
+            {QStringLiteral("apiKey"), QStringLiteral("new-secret")}}},
+        QString(), &merged).ok && merged.configs.first().apiKey == QStringLiteral("new-secret"),
+        QStringLiteral("explicit key may move endpoint"));
+    require(AiPolicy::merge(existing,
+        {QJsonObject{{QStringLiteral("id"), QStringLiteral("a")},
+            {QStringLiteral("apiBase"), QStringLiteral("https://api.example.com")},
+            {QStringLiteral("model"), QStringLiteral("fixture")},
+            {QStringLiteral("apiKey"), QString()}}},
+        QString(), &merged).ok && merged.configs.first().apiKey.isEmpty(),
+        QStringLiteral("empty key may move endpoint and clear"));
 
     require(AiPolicy::estimateTokens(QStringLiteral("hello world")) > 0, QStringLiteral("token estimate"));
     require(AiPolicy::redact(QStringLiteral("Bearer fixture-key and fixture-key"), QStringLiteral("fixture-key"))
@@ -330,6 +350,20 @@ void testHttp(const QString& root)
     require(service.readConfigs(&result).ok, QStringLiteral("read configs"));
     require(result.value(QStringLiteral("configs")).toArray().size() == 1, QStringLiteral("config count"));
     require(!QJsonDocument(result).toJson().contains("fixture-key"), QStringLiteral("config view redacts key"));
+
+    std::atomic_bool cancelList{true};
+    const auto listStarted = std::chrono::steady_clock::now();
+    const AiError cancelledList = service.listModels(QJsonObject{{QStringLiteral("config"),
+                                                                    QJsonObject{{QStringLiteral("id"), QStringLiteral("fixture")},
+                                                                        {QStringLiteral("apiBase"), fixture.baseUrl()},
+                                                                        {QStringLiteral("model"), QStringLiteral("fixture-model")}}}},
+        &result, &cancelList);
+    const auto listElapsed = std::chrono::steady_clock::now() - listStarted;
+    require(!cancelledList.ok && cancelledList.code == QStringLiteral("cancelled")
+            && listElapsed < std::chrono::seconds(5),
+        QStringLiteral("pre-cancelled list models: ok=%1 code=%2 elapsed=%3ms")
+            .arg(cancelledList.ok).arg(cancelledList.code)
+            .arg(std::chrono::duration_cast<std::chrono::milliseconds>(listElapsed).count()));
 
     require(service.listModels(QJsonObject{{QStringLiteral("config"),
                                                QJsonObject{{QStringLiteral("id"), QStringLiteral("fixture")},
@@ -485,6 +519,52 @@ void testAgentsAndTemplates(const QString& root)
     require(imported.importLocalStorage(payload, &importedResult).ok
         && importedResult.value(QStringLiteral("importedConversations")).toInt() == 0,
         QStringLiteral("import idempotent"));
+    AiConversation importedConversation;
+    require(imported.getConversation(QStringLiteral("legacy-c"), &importedConversation).ok
+        && importedConversation.messages.size() == 1, QStringLiteral("object workspace activeId import"));
+    QJsonObject listedAfterImport;
+    require(imported.listConversations(&listedAfterImport).ok
+        && listedAfterImport.value(QStringLiteral("activeId")).toString() == QStringLiteral("legacy-c"),
+        QStringLiteral("object workspace activeId retained"));
+
+    QTemporaryDir stringWorkspaceRoot;
+    require(stringWorkspaceRoot.isValid(), QStringLiteral("string workspace temp"));
+    AiAgentStore stringWorkspaceStore(stringWorkspaceRoot.path());
+    const QString serializedWorkspace = QString::fromUtf8(QJsonDocument(QJsonObject{
+        {QStringLiteral("conversations"), QJsonArray{QJsonObject{
+             {QStringLiteral("id"), QStringLiteral("string-c")},
+             {QStringLiteral("messages"), QJsonArray{QJsonObject{
+                  {QStringLiteral("id"), QStringLiteral("string-m")},
+                  {QStringLiteral("role"), QStringLiteral("user")},
+                  {QStringLiteral("content"), QStringLiteral("字符串会话")}}}}}}},
+        {QStringLiteral("activeId"), QStringLiteral("string-c")}}).toJson(QJsonDocument::Compact));
+    QJsonObject stringImport;
+    require(stringWorkspaceStore.importLocalStorage(QJsonObject{
+        {QStringLiteral("workspace"), serializedWorkspace}}, &stringImport).ok,
+        QStringLiteral("string workspace import"));
+    QJsonObject stringListed;
+    require(stringWorkspaceStore.listConversations(&stringListed).ok
+        && stringListed.value(QStringLiteral("activeId")).toString() == QStringLiteral("string-c"),
+        QStringLiteral("string workspace activeId retained"));
+
+    const QString originalConversation = readFile(imported.workspacePath());
+    AiConversation idempotentConversation;
+    require(imported.appendMessage(QStringLiteral("legacy-c"),
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("legacy-m")},
+            {QStringLiteral("role"), QStringLiteral("user")},
+            {QStringLiteral("content"), QStringLiteral("重复消息")}},
+        &idempotentConversation).ok
+        && idempotentConversation.messages.size() == 1
+        && readFile(imported.workspacePath()) == originalConversation,
+        QStringLiteral("append message idempotent by id"));
+
+    QJsonObject oversizedMessage = QJsonObject{{QStringLiteral("id"), QStringLiteral("too-long")},
+        {QStringLiteral("role"), QStringLiteral("user")},
+        {QStringLiteral("content"), QString(20001, QLatin1Char('x'))}};
+    const AiError oversizedError = imported.appendMessage(
+        QStringLiteral("legacy-c"), oversizedMessage, &idempotentConversation);
+    require(!oversizedError.ok && oversizedError.code == QStringLiteral("invalid_content"),
+        QStringLiteral("oversized message rejected"));
 
     bool removed = false;
     require(store.deleteConversation(QStringLiteral("c1"), &removed).ok && removed, QStringLiteral("delete conversation"));

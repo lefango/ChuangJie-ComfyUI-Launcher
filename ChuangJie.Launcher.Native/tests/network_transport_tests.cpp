@@ -733,13 +733,12 @@ void testRedirectedRangeCannotContinueAcrossUrl()
     writeFile(destination, "previous destination");
     const auto result = DownloadService::download({fixture.url("/start")}, destination, {},
         QNetworkProxy(QNetworkProxy::NoProxy), quickPolicy(3));
-    require(result.succeeded() && result.attempts == 3, "download did not restart after redirect");
-    require(readFile(destination) == completePayload, "redirected partial response was appended");
     QByteArray sequence;
     for (const auto& request : fixture.requests())
         sequence += request.target + " " + request.headers.value("range") + "; ";
-    require(fixture.requestCount() == 4,
-        "redirect produced an unexpected request sequence: " + sequence);
+    require(result.succeeded(), "download did not restart after redirect: "
+        + QByteArray::number(static_cast<int>(result.error)) + " sequence=" + sequence);
+    require(readFile(destination) == completePayload, "redirected partial response was appended");
     const auto& requests = fixture.requests();
     require(requests.at(0).target == "/start" && requests.at(0).headers.value("range").isEmpty(),
         "initial request was not a full download");
@@ -750,6 +749,8 @@ void testRedirectedRangeCannotContinueAcrossUrl()
         "redirected request did not reach the different resource with Range");
     require(requests.at(3).target == "/start" && requests.at(3).headers.value("range").isEmpty(),
         "retry after redirect kept the partial state");
+    require(result.attempts == 4 && fixture.requestCount() == 5,
+        "redirect produced an unexpected request sequence: " + sequence);
     require(!hasPartFile(directory), "redirect recovery left a staging file");
 }
 
@@ -964,6 +965,256 @@ void testDestinationWriteFailurePreservesExistingDirectory()
     require(!hasPartFile(directory), "destination write failure left a staging file");
 }
 
+void testCrossCallCancellationResumesWithRange()
+{
+    const QByteArray payload("cross-call-resumable-payload-with-stable-validator");
+    const QByteArray etag("\"cross-call-etag\"");
+    const QByteArray lastModified("Wed, 30 Dec 2026 01:02:03 GMT");
+    HttpFixture fixture([payload, etag, lastModified](const HttpRequest& request) {
+        HttpReply reply;
+        reply.headers.insert("ETag", etag);
+        reply.headers.insert("Last-Modified", lastModified);
+        reply.headers.insert("Content-Length", QByteArray::number(payload.size()));
+        if (request.headers.value("range").isEmpty()) {
+            reply.body = payload;
+            reply.bodyChunkSize = 1;
+            reply.bodyChunkDelayMs = 8;
+            return reply;
+        }
+        const QByteArray range = request.headers.value("range");
+        bool ok = false;
+        const qint64 offset = range.mid(6, range.indexOf('-') - 6).toLongLong(&ok);
+        require(ok && offset > 0 && offset < payload.size(), "unexpected resume range");
+        reply.status = 206;
+        reply.reason = "Partial Content";
+        reply.body = payload.mid(static_cast<qsizetype>(offset));
+        reply.headers.insert("Content-Range", "bytes " + QByteArray::number(offset) + "-"
+            + QByteArray::number(payload.size() - 1) + "/" + QByteArray::number(payload.size()));
+        reply.headers.insert("Content-Length", QByteArray::number(payload.size() - offset));
+        return reply;
+    });
+
+    QTemporaryDir directory;
+    const auto destination = destinationIn(directory);
+    writeFile(destination, "old destination");
+    std::atomic_bool cancelled = false;
+    const auto first = DownloadService::download({fixture.url()}, destination, sha256(payload),
+        QNetworkProxy(QNetworkProxy::NoProxy), quickPolicy(1),
+        [&cancelled](qint64 received, std::optional<qint64>) {
+            if (received >= 8) cancelled.store(true);
+        },
+        [&cancelled] { return cancelled.load(); });
+    require(first.error == ErrorKind::Cancelled, "first call was not cancelled");
+    require(readFile(destination) == QByteArray("old destination"),
+        "cancelled first call replaced the destination");
+    const auto partPath = destination + QStringLiteral(".part");
+    const auto metadataPath = destination + QStringLiteral(".part.json");
+    require(QFileInfo::exists(partPath) && QFileInfo(partPath).size() > 0,
+        "cancelled first call did not retain a resumable part file");
+    require(QFileInfo::exists(metadataPath), "cancelled first call did not retain metadata");
+    const qint64 retainedBytes = QFileInfo(partPath).size();
+
+    const auto second = DownloadService::download({fixture.url()}, destination, sha256(payload),
+        QNetworkProxy(QNetworkProxy::NoProxy), quickPolicy(1));
+    require(second.succeeded(), "second call did not resume");
+    require(readFile(destination) == payload, "resumed payload was corrupted");
+    require(fixture.requestCount() == 2, "cross-call resume request count was incorrect");
+    require(fixture.requests().at(1).headers.value("range")
+            == "bytes=" + QByteArray::number(retainedBytes) + "-",
+        "second call did not request the retained offset");
+    require(fixture.requests().at(1).headers.value("if-range") == etag,
+        "second call did not send the strong ETag in If-Range");
+    require(!QFileInfo::exists(partPath) && !QFileInfo::exists(metadataPath),
+        "successful resumed download left staging files");
+}
+
+void testResumeRejectsDifferentSourceAndUnsafeMetadata()
+{
+    const QByteArray payload("source-bound-payload");
+    const QByteArray etag("\"source-bound\"");
+    int firstRequests = 0;
+    HttpFixture first([&](const HttpRequest& request) {
+        ++firstRequests;
+        HttpReply reply;
+        reply.headers.insert("ETag", etag);
+        reply.headers.insert("Content-Length", QByteArray::number(payload.size()));
+        if (request.headers.value("range").isEmpty()) {
+            reply.body = payload;
+            reply.bodyChunkSize = 1;
+            reply.bodyChunkDelayMs = 8;
+        } else {
+            reply.status = 206;
+            reply.reason = "Partial Content";
+            reply.body = payload.mid(7);
+            reply.headers.insert("Content-Range", "bytes 7-18/19");
+            reply.headers.insert("Content-Length", QByteArray::number(payload.size() - 7));
+        }
+        return reply;
+    });
+    HttpFixture second([payload](const HttpRequest&) {
+        HttpReply reply;
+        reply.body = payload;
+        reply.headers.insert("ETag", "\"other-source\"");
+        return reply;
+    });
+
+    QTemporaryDir directory;
+    const auto destination = destinationIn(directory);
+    std::atomic_bool cancelled = false;
+    const auto interrupted = DownloadService::download({first.url()}, destination, sha256(payload),
+        QNetworkProxy(QNetworkProxy::NoProxy), quickPolicy(1),
+        [&cancelled](qint64 received, std::optional<qint64>) {
+            if (received >= 7) cancelled.store(true);
+        },
+        [&cancelled] { return cancelled.load(); });
+    require(interrupted.error == ErrorKind::Cancelled, "source binding setup was not cancelled");
+    require(QFileInfo::exists(destination + QStringLiteral(".part")),
+        "source binding setup did not retain a part");
+
+    const auto metadataPath = destination + QStringLiteral(".part.json");
+    const QByteArray metadata = readFile(metadataPath);
+    require(!metadata.contains("source-bound-payload") && !metadata.contains("etag:"),
+        "metadata persisted request data");
+    require(!metadata.contains("token") && !metadata.contains("secret"),
+        "metadata contained unexpected credential-like text");
+
+    const auto different = DownloadService::download({second.url()}, destination, sha256(payload),
+        QNetworkProxy(QNetworkProxy::NoProxy), quickPolicy(1));
+    require(different.succeeded(), "different source could not download after discarding stale part");
+    require(firstRequests == 1, "first source was contacted again unexpectedly");
+    require(second.requestCount() == 1 && second.requests().at(0).headers.value("range").isEmpty(),
+        "different source received a stale Range request");
+    require(readFile(destination) == payload, "different source payload was incorrect");
+
+    writeFile(destination + QStringLiteral(".part"), "tampered");
+    writeFile(metadataPath, QByteArray("{\"version\":1,\"source\":\"secret-token\"}"));
+    const auto rejected = DownloadService::download({second.url()}, destination, sha256(payload),
+        QNetworkProxy(QNetworkProxy::NoProxy), quickPolicy(1));
+    require(rejected.succeeded(), "unsafe metadata prevented a safe full download");
+    require(second.requestCount() == 2 && second.requests().at(1).headers.value("range").isEmpty(),
+        "unsafe metadata caused a Range request");
+}
+
+void testValidatorOrLengthChangeRestartsSafely()
+{
+    const QByteArray payload("validator-change-payload");
+    int requestCount = 0;
+    HttpFixture fixture([&](const HttpRequest& request) {
+        ++requestCount;
+        HttpReply reply;
+        reply.headers.insert("Content-Length", QByteArray::number(payload.size()));
+        if (requestCount == 1) {
+            reply.headers.insert("ETag", "\"version-1\"");
+            reply.body = payload;
+            reply.bodyChunkSize = 1;
+            reply.bodyChunkDelayMs = 8;
+        } else if (requestCount == 2) {
+            reply.status = 206;
+            reply.reason = "Partial Content";
+            reply.headers.insert("ETag", "\"version-2\"");
+            reply.headers.insert("Content-Range", "bytes 8-" + QByteArray::number(payload.size() - 1)
+                + "/" + QByteArray::number(payload.size()));
+            reply.body = payload.mid(8);
+        } else {
+            reply.headers.insert("ETag", "\"version-2\"");
+            reply.body = payload;
+        }
+        return reply;
+    });
+    QTemporaryDir directory;
+    const auto destination = destinationIn(directory);
+    std::atomic_bool cancelled = false;
+    const auto interrupted = DownloadService::download({fixture.url()}, destination, {},
+        QNetworkProxy(QNetworkProxy::NoProxy), quickPolicy(1),
+        [&cancelled](qint64 received, std::optional<qint64>) {
+            if (received >= 8) cancelled.store(true);
+        },
+        [&cancelled] { return cancelled.load(); });
+    require(interrupted.error == ErrorKind::Cancelled, "validator setup was not cancelled");
+
+    const auto restarted = DownloadService::download({fixture.url()}, destination, {},
+        QNetworkProxy(QNetworkProxy::NoProxy), quickPolicy(1));
+    require(restarted.succeeded(), "validator change did not trigger a safe full retry");
+    require(readFile(destination) == payload, "validator change corrupted the payload");
+    require(requestCount == 3, "validator change did not retry from zero");
+    require(fixture.requests().at(1).headers.value("range").startsWith("bytes="),
+        "validator change scenario did not attempt resume");
+    require(fixture.requests().at(2).headers.value("range").isEmpty(),
+        "retry after validator change kept the Range header");
+}
+
+void testConcurrentDestinationLock()
+{
+    HttpFixture slow([](const HttpRequest&) {
+        HttpReply reply;
+        reply.body = QByteArray(64, 'l');
+        reply.bodyChunkSize = 1;
+        reply.bodyChunkDelayMs = 25;
+        reply.headers.insert("ETag", "\"lock\"");
+        reply.headers.insert("Content-Length", "64");
+        return reply;
+    });
+    QTemporaryDir directory;
+    const auto destination = destinationIn(directory);
+    std::atomic_bool started = false;
+    bool secondAttempted = false;
+    DownloadResult second;
+    QTimer contender;
+    contender.setInterval(5);
+    QObject::connect(&contender, &QTimer::timeout, [&] {
+        if (!started.load()) return;
+        secondAttempted = true;
+        second = DownloadService::download({slow.url()}, destination, {},
+            QNetworkProxy(QNetworkProxy::NoProxy), quickPolicy(1));
+        contender.stop();
+    });
+    contender.start();
+    const auto first = DownloadService::download({slow.url()}, destination, {},
+        QNetworkProxy(QNetworkProxy::NoProxy), quickPolicy(1),
+        [&](qint64 received, std::optional<qint64>) {
+            if (received > 0) started.store(true);
+        });
+    contender.stop();
+    require(first.succeeded(), "primary locked download failed");
+    require(secondAttempted && second.error == ErrorKind::Io,
+        "concurrent download did not fail on the destination lock");
+    require(readFile(destination) == QByteArray(64, 'l'),
+        "concurrent download corrupted the primary output");
+}
+
+void testMetadataRedactsQueryAndRejectsCredentials()
+{
+    const QByteArray payload("redacted-metadata-payload");
+    HttpFixture fixture([payload](const HttpRequest&) {
+        HttpReply reply;
+        reply.headers.insert("ETag", "\"redaction\"");
+        reply.body = payload;
+        return reply;
+    });
+    QTemporaryDir directory;
+    const auto destination = destinationIn(directory);
+    const auto source = QUrl(fixture.url().toString() + QStringLiteral("?token=secret-query"));
+    std::atomic_bool cancelled = false;
+    const auto interrupted = DownloadService::download({source}, destination, {},
+        QNetworkProxy(QNetworkProxy::NoProxy), quickPolicy(1),
+        [&cancelled](qint64 received, std::optional<qint64>) {
+            if (received > 0) cancelled.store(true);
+        },
+        [&cancelled] { return cancelled.load(); });
+    require(interrupted.error == ErrorKind::Cancelled, "metadata redaction setup was not cancelled");
+    const auto metadata = readFile(destination + QStringLiteral(".part.json"));
+    require(!metadata.contains("secret-query") && !metadata.contains("token="),
+        "metadata persisted the source query string");
+
+    QTemporaryDir credentialDirectory;
+    const QUrl withCredentials(QStringLiteral("http://alice:secret@127.0.0.1/payload"));
+    const auto rejected = DownloadService::download({withCredentials}, destinationIn(credentialDirectory),
+        {}, QNetworkProxy(QNetworkProxy::NoProxy), quickPolicy(1));
+    require(rejected.error == ErrorKind::InvalidInput,
+        "source URL with embedded credentials was accepted");
+    require(fixture.requestCount() == 1, "credentialed URL was sent to the source");
+}
+
 using Test = std::pair<const char*, std::function<void()>>;
 
 } // namespace
@@ -1002,6 +1253,11 @@ int main(int argc, char** argv)
         {"empty source list rejected", testEmptySourceListIsRejected},
         {"malformed SHA-256 rejected", testMalformedSha256IsRejected},
         {"destination write failure", testDestinationWriteFailurePreservesExistingDirectory},
+        {"cross-call cancellation resumes", testCrossCallCancellationResumesWithRange},
+        {"source-bound resume metadata", testResumeRejectsDifferentSourceAndUnsafeMetadata},
+        {"validator change restarts safely", testValidatorOrLengthChangeRestartsSafely},
+        {"concurrent destination lock", testConcurrentDestinationLock},
+        {"metadata redaction and credentials", testMetadataRedactsQueryAndRejectsCredentials},
     };
 
     int failures = 0;

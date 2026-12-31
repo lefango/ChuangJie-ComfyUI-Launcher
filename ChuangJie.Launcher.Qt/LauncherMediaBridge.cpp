@@ -102,17 +102,12 @@ bool supportedExtension(const QString& path)
 
 } // namespace
 
-LauncherMediaBridge::LauncherMediaBridge(QString dataRoot, QObject* parent)
+LauncherMediaBridge::LauncherMediaBridge(QString installationRoot, QString imageLibraryRoot,
+                                         QObject* parent)
     : QObject(parent),
-      m_dataRoot(QDir::cleanPath(QFileInfo(std::move(dataRoot)).absoluteFilePath()))
+      m_installationRoot(QDir::cleanPath(QFileInfo(std::move(installationRoot)).absoluteFilePath())),
+      m_imageLibraryRoot(QDir::cleanPath(QFileInfo(std::move(imageLibraryRoot)).absoluteFilePath()))
 {
-}
-
-QString LauncherMediaBridge::installationRoot() const
-{
-    // Matches LauncherPaths.InstallationRootFromData(dataRoot): the launcher
-    // data directory is normally <installation>/data.
-    return QFileInfo(m_dataRoot).absolutePath();
 }
 
 QString LauncherMediaBridge::resolve(const QString& virtualUrl) const
@@ -145,12 +140,12 @@ QString LauncherMediaBridge::resolve(const QString& virtualUrl) const
     QString root;
     QStringList localParts = parts;
     if (materials) {
-        root = QDir(installationRoot()).filePath(QStringLiteral("materials/image_library"));
+        root = m_imageLibraryRoot;
     } else if (parts.size() > 1 && parts.constFirst().compare(QStringLiteral("output_media"), Qt::CaseInsensitive) == 0) {
-        root = QDir(installationRoot()).filePath(QStringLiteral("materials/output_media"));
+        root = QDir(m_installationRoot).filePath(QStringLiteral("materials/output_media"));
         localParts.removeFirst();
     } else {
-        root = QDir(installationRoot()).filePath(QStringLiteral("materials/output_images"));
+        root = QDir(m_installationRoot).filePath(QStringLiteral("materials/output_images"));
     }
     if (localParts.isEmpty()) return {};
     const QString target = QDir(root).filePath(localParts.join(QLatin1Char('/')));

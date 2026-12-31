@@ -11,24 +11,14 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
-#include <QLockFile>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QRegularExpression>
 #include <QSet>
-#include <QThread>
 
 #include <algorithm>
 
-#if defined(Q_OS_WIN)
-#    ifndef WIN32_LEAN_AND_MEAN
-#        define WIN32_LEAN_AND_MEAN
-#    endif
-#    ifndef NOMINMAX
-#        define NOMINMAX
-#    endif
-#    include <windows.h>
-#endif
+#include "../../common/library_lock.hpp"
 
 namespace cj::sharing {
 namespace {
@@ -144,8 +134,7 @@ ShareError readLibrary(const QString& rootPath, ShareLibrary* library)
         return ShareError::failure(QStringLiteral("io_error"),
             QStringLiteral("素材路径包含链接或重解析点，请使用普通文件夹。"));
     }
-    QLockFile lock(QDir(root).filePath(QStringLiteral(".library.lock")));
-    lock.setStaleLockTime(0);
+    cj::media::LibraryLock lock(QDir(root).filePath(QStringLiteral(".library.lock")));
     if (!lock.tryLock(10000)) {
         return ShareError::failure(QStringLiteral("busy"), QStringLiteral("素材库正在被另一项操作占用，请稍后重试。"));
     }
@@ -288,11 +277,20 @@ ShareLibraryPort ShareLibraryPort::filesystem(const QString& installationRoot)
         && QDir(root).exists(QStringLiteral("image_library"))) {
         root = QFileInfo(root).absolutePath();
     }
-    const QString libraryRoot = normalizedPath(QDir(root).filePath(QStringLiteral("materials/image_library")));
-    QDir().mkpath(libraryRoot);
+    const QString standard = normalizedPath(QDir(root).filePath(QStringLiteral("materials/image_library")));
+    const QString legacy = normalizedPath(QDir(root).filePath(QString::fromUtf8("素材库")));
+    const QString libraryRoot = QFileInfo::exists(standard) || !QFileInfo::exists(legacy)
+        ? standard : legacy;
+    return fromLibraryRoot(libraryRoot);
+}
+
+ShareLibraryPort ShareLibraryPort::fromLibraryRoot(const QString& libraryRoot)
+{
+    const QString root = normalizedPath(libraryRoot);
+    QDir().mkpath(root);
     return ShareLibraryPort{
-        [libraryRoot](ShareLibrary* library) { return readLibrary(libraryRoot, library); },
-        [libraryRoot](const QString& relative) { return resolveLibraryFile(libraryRoot, relative); },
+        [root](ShareLibrary* library) { return readLibrary(root, library); },
+        [root](const QString& relative) { return resolveLibraryFile(root, relative); },
     };
 }
 
@@ -413,6 +411,13 @@ QUrl ShareService::localOrigin() const
     return server_ ? server_->origin() : QUrl();
 }
 
+QUrl ShareService::publicOrigin() const
+{
+    if (server_ && server_->running())
+        return routes().primary;
+    return {};
+}
+
 ShareRoutes ShareService::routes() const
 {
     if (server_ && server_->running()) {
@@ -454,10 +459,11 @@ QJsonObject ShareService::makeState(bool ok, const QString& requestId, const QSt
         state.insert(QStringLiteral("error"), loadError.message);
         return state;
     }
-    const QUrl origin = routes().primary;
+    const QUrl origin = publicOrigin();
+    const QUrl linkOrigin = options_.allowLocalUrls && !origin.isValid() ? localOrigin() : origin;
     QJsonArray shareArray;
     for (const MaterialShare& share : shares) {
-        shareArray.append(shareToJson(share, origin));
+        shareArray.append(shareToJson(share, linkOrigin));
     }
     state.insert(QStringLiteral("shares"), shareArray);
     state.insert(QStringLiteral("defaults"), QJsonObject{
@@ -467,10 +473,14 @@ QJsonObject ShareService::makeState(bool ok, const QString& requestId, const QSt
         {QStringLiteral("note"), defaults.note},
         {QStringLiteral("hasPassword"), defaults.protectedPassword.has_value()},
     });
+    const bool hasActiveShare = std::any_of(shares.cbegin(), shares.cend(),
+        [](const MaterialShare& share) { return !share.cancelled; });
+    state.insert(QStringLiteral("localOrigin"), server_ && server_->running()
+        ? QJsonValue(localOrigin().toString(QUrl::FullyEncoded)) : QJsonValue(QJsonValue::Null));
     state.insert(QStringLiteral("networkError"),
-        origin.isValid() || std::none_of(shares.cbegin(), shares.cend(),
-            [](const MaterialShare& share) { return !share.cancelled; })
-            ? QJsonValue(QJsonValue::Null) : QJsonValue(QStringLiteral("分享隧道未连接。")));
+        origin.isValid() || !hasActiveShare
+            ? QJsonValue(QJsonValue::Null)
+            : QJsonValue(QStringLiteral("分享公网隧道未连接，当前仅可通过本机地址访问。")));
     return state;
 }
 
@@ -550,8 +560,12 @@ ShareResultEvent ShareService::dispatch(const QString& requestId, const QString&
         event.error = failure.message;
         event.payload = makeState(false, requestId, failure.message);
     } else {
-        event.ok = true;
         event.payload = makeState(true, requestId);
+        event.ok = event.payload.value(QStringLiteral("ok")).toBool();
+        if (!event.ok) {
+            event.errorCode = QStringLiteral("store_error");
+            event.error = event.payload.value(QStringLiteral("error")).toString();
+        }
     }
     emit resultReady(event);
     return event;

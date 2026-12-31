@@ -26,6 +26,18 @@ Item {
     property bool loadingVersions: false
     property var versionItems: []
     property string selectedRevision: ""
+    property string refreshRequestId: ""
+    property bool refreshing: false
+    property string actionRequestId: ""
+    property string actionCommand: ""
+    property bool actionRunning: false
+    property string actionPlugin: ""
+    property string pluginNotice: ""
+    property var pluginOverride: []
+    property string pluginOverrideProfile: ""
+    property bool hasPluginOverride: false
+    property string settingRequestId: ""
+    property bool settingSaving: false
 
     readonly property string environmentKey: JSON.stringify([
         String(launcherState.currentProfileId || ""),
@@ -35,8 +47,13 @@ Item {
     ])
     readonly property bool blocked: launcherState.environmentBlocked
     readonly property bool dialogOpen: loadingVersions || versionItems.length > 0
+    readonly property bool busy: refreshing || actionRunning || loadingVersions
+                                || pendingPlugin.length > 0
     readonly property var sortedPlugins: {
-        const items = Array.isArray(launcherState.plugins) ? launcherState.plugins.slice() : []
+        const source = hasPluginOverride && pluginOverrideProfile === launcherState.currentProfileId
+                ? pluginOverride
+                : launcherState.plugins
+        const items = launcherState.asList(source).slice()
         items.sort(function(left, right) {
             const leftRequired = page.isRequiredPlugin(left) ? 1 : 0
             const rightRequired = page.isRequiredPlugin(right) ? 1 : 0
@@ -66,6 +83,16 @@ Item {
         if (!plugin) return ""
         return JSON.stringify([plugin.name, plugin.enabled, plugin.isGit, plugin.remote])
     }
+    function requestKey(prefix) {
+        return prefix + "-" + Date.now() + "-" + Math.floor(Math.random() * 1000000000)
+    }
+    function selectedVersionItem() {
+        for (let index = 0; index < versionItems.length; ++index) {
+            if (String(versionItems[index].name || "") === selectedRevision)
+                return versionItems[index]
+        }
+        return null
+    }
     function currentPlugin(name) {
         for (let index = 0; index < sortedPlugins.length; ++index) {
             if (String(sortedPlugins[index].name || "") === name) return sortedPlugins[index]
@@ -82,6 +109,7 @@ Item {
     }
     function closeVersions(sendCancel) {
         const hadRequest = pendingPlugin.length > 0
+        const pluginToCancel = pendingPlugin
         pendingPlugin = ""
         pendingSignature = ""
         pendingEnvironmentKey = ""
@@ -90,15 +118,29 @@ Item {
         loadingVersions = false
         versionItems = []
         selectedRevision = ""
-        if (sendCancel === true && hadRequest) adapter.sendCommand("plugins.cancelSwitch")
+        if (sendCancel === true && hadRequest) {
+            const payload = { "profileId": launcherState.currentProfileId }
+            if (pluginToCancel.length > 0) payload.plugin = pluginToCancel
+            adapter.sendCommand("plugins.cancelSwitch", payload)
+        }
     }
     function refreshIfActive() {
-        if (!active || blocked) return
+        if (!active || blocked || refreshing || actionRunning || pendingPlugin.length > 0) return
         pluginError = ""
-        adapter.sendCommand("plugins.refresh", { "profileId": launcherState.currentProfileId })
+        pluginNotice = ""
+        refreshing = true
+        refreshRequestId = requestKey("plugins-refresh")
+        if (!adapter.sendCommand("plugins.refresh", {
+            "profileId": launcherState.currentProfileId,
+            "requestId": refreshRequestId
+        })) {
+            refreshing = false
+            refreshRequestId = ""
+            pluginError = "未能提交插件列表刷新请求。"
+        }
     }
     function runAction(action, plugin) {
-        if (!active || blocked || pendingPlugin.length > 0) return
+        if (!active || blocked || busy || settingSaving) return
         if (plugin && isRequiredPlugin(plugin) && action === "uninstall") {
             notify("创界插件是启动器必需组件，不能卸载。")
             return
@@ -114,13 +156,48 @@ Item {
         const payload = action === "install"
                 ? { "repository": repository.trim() }
                 : { "plugin": String(plugin ? plugin.name : "") }
+        if (action !== "install" && String(payload.plugin || "").trim().length === 0) {
+            notify("插件名称为空，请刷新列表后重试。")
+            return
+        }
         pluginError = ""
+        pluginNotice = ""
+        actionPlugin = String(plugin ? plugin.name : "")
+        actionCommand = "plugins." + action
+        actionRequestId = requestKey("plugins-" + action)
+        actionRunning = true
         payload.profileId = launcherState.currentProfileId
-        if (!adapter.sendCommand("plugins." + action, payload))
-            notify("未能提交插件操作。")
+        payload.requestId = actionRequestId
+        if (!adapter.sendCommand(actionCommand, payload)) {
+            actionRunning = false
+            actionCommand = ""
+            actionRequestId = ""
+            actionPlugin = ""
+            pluginError = "未能提交插件操作。"
+        }
+    }
+    function setAutoUpdate(value) {
+        if (!active || blocked || busy || settingSaving) return
+        settingRequestId = requestKey("plugins-auto-update")
+        settingSaving = true
+        pluginError = ""
+        if (!adapter.sendCommand("settings.setValue", {
+            "scope": "app",
+            "name": "autoUpdatePlugins",
+            "value": value,
+            "editId": settingRequestId
+        })) {
+            settingRequestId = ""
+            settingSaving = false
+            pluginError = "未能保存插件自动更新设置。"
+        }
     }
     function requestVersions(plugin) {
-        if (!active || blocked || !plugin || !plugin.isGit || pendingPlugin.length > 0) return
+        if (!active || blocked || !plugin || !plugin.isGit || busy || settingSaving) return
+        if (String(plugin.name || "").trim().length === 0) {
+            pluginError = "插件名称为空，请刷新列表后重试。"
+            return
+        }
         pendingPlugin = String(plugin.name || "")
         pendingSignature = pluginSignature(plugin)
         pendingEnvironmentKey = environmentKey
@@ -134,11 +211,19 @@ Item {
             "plugin": pendingPlugin,
             "requestId": pendingRequestId,
             "profileId": launcherState.currentProfileId
-        }))
+        })) {
             closeVersions(false)
+            pluginError = "未能读取插件版本列表。"
+        }
     }
     function confirmVersion() {
-        if (!active || blocked || pendingPlugin.length === 0 || selectedRevision.length === 0) return
+        if (!active || blocked || busy || settingSaving
+                || pendingPlugin.length === 0 || selectedRevision.length === 0) return
+        const choice = selectedVersionItem()
+        if (!choice || String(choice.name || "") !== selectedRevision) {
+            pluginError = "所选插件版本不在当前列表中，请重新选择。"
+            return
+        }
         const plugin = currentPlugin(pendingPlugin)
         if (!plugin || pluginSignature(plugin) !== pendingSignature
                 || pendingEnvironmentKey !== environmentKey) {
@@ -146,10 +231,26 @@ Item {
             notify("插件状态已变化，请重新选择。")
             return
         }
+        const pluginName = pendingPlugin
+        const revision = selectedRevision
+        actionCommand = "plugins.confirmSwitch"
+        actionRequestId = requestKey("plugins-confirm-switch")
+        actionRunning = true
+        pluginError = ""
+        pluginNotice = ""
         if (adapter.sendCommand("plugins.confirmSwitch", {
-            "revision": selectedRevision,
-            "profileId": launcherState.currentProfileId
-        })) closeVersions(false)
+            "plugin": pluginName,
+            "revision": revision,
+            "profileId": launcherState.currentProfileId,
+            "requestId": actionRequestId
+        })) {
+            closeVersions(false)
+        } else {
+            actionRunning = false
+            actionCommand = ""
+            actionRequestId = ""
+            pluginError = "未能提交插件版本切换请求。"
+        }
     }
 
     onActiveChanged: {
@@ -158,6 +259,18 @@ Item {
     }
     onEnvironmentKeyChanged: {
         pluginError = ""
+        pluginNotice = ""
+        hasPluginOverride = false
+        pluginOverride = []
+        pluginOverrideProfile = ""
+        actionRunning = false
+        actionCommand = ""
+        actionRequestId = ""
+        actionPlugin = ""
+        settingRequestId = ""
+        settingSaving = false
+        refreshing = false
+        refreshRequestId = ""
         if (pendingPlugin.length > 0) {
             closeVersions(true)
             notify("环境已变化，请重新选择插件版本。")
@@ -174,19 +287,149 @@ Item {
             const type = String(event.type || "")
             const command = String(event.command || "")
             const requestId = String(event.requestId || "")
-            if (type === "toast" && command.startsWith("plugins.") && event.severity !== "info") {
-                if (command === "plugins.switch") {
-                    if (!requestId || requestId !== page.pendingRequestId) return
-                    page.closeVersions(false)
+            if (type === "plugins") {
+                if (event.profileId && String(event.profileId) !== page.launcherState.currentProfileId)
+                    return
+                if (page.refreshRequestId.length > 0
+                        && (!requestId || requestId === page.refreshRequestId)
+                        && (!command || command === "plugins.refresh")) {
+                    const failed = event.ok === false
+                    page.refreshing = false
+                    page.refreshRequestId = ""
+                    page.pluginError = failed
+                            ? String(event.message || "刷新插件列表失败。") : ""
+                    page.pluginNotice = failed
+                            ? "" : String(event.message || "插件列表已刷新。")
                 }
-                page.pluginError = String(event.message || "当前宿主未接受插件请求。")
+                if (page.actionRequestId.length > 0
+                        && (!requestId || requestId === page.actionRequestId
+                            || command === page.actionCommand)) {
+                    const failed = event.ok === false
+                    page.actionRunning = false
+                    page.actionCommand = ""
+                    page.actionRequestId = ""
+                    page.actionPlugin = ""
+                    page.pluginError = failed ? String(event.message || "插件操作失败。") : ""
+                    page.pluginNotice = failed ? "" : String(event.message || "插件操作已完成。")
+                }
+                if (event.plugins !== undefined && event.plugins !== null && event.ok !== false) {
+                    page.pluginOverride = page.launcherState.asList(event.plugins)
+                    page.pluginOverrideProfile = page.launcherState.currentProfileId
+                    page.hasPluginOverride = true
+                }
                 return
+            }
+            if (type === "pluginResult") {
+                if (event.profileId && String(event.profileId) !== page.launcherState.currentProfileId)
+                    return
+                if (page.actionRequestId.length > 0
+                        && (!requestId || requestId === page.actionRequestId
+                            || command === page.actionCommand)) {
+                    const failed = event.ok === false
+                    page.actionRunning = false
+                    page.actionCommand = ""
+                    page.actionRequestId = ""
+                    page.actionPlugin = ""
+                    page.pluginError = failed ? String(event.message || "插件操作失败。") : ""
+                    page.pluginNotice = failed ? "" : String(event.message || "插件操作已完成。")
+                }
+                return
+            }
+            if (type === "toast" && page.pendingRequestId.length > 0
+                    && page.pendingPlugin.length > 0
+                    && !command
+                    && requestId === page.pendingRequestId) {
+                page.closeVersions(false)
+                page.pluginError = String(event.message || "读取插件版本列表失败。")
+                return
+            }
+            if (type === "settingSaved" || type === "settingRejected") {
+                if (page.settingRequestId.length > 0 && event.editId === page.settingRequestId) {
+                    const failed = type === "settingRejected"
+                    page.settingRequestId = ""
+                    page.settingSaving = false
+                    page.pluginError = failed ? String(event.message || "保存插件自动更新设置失败。") : ""
+                    page.pluginNotice = failed ? "" : String(event.message || "插件自动更新设置已保存。")
+                }
+                return
+            }
+            if (type === "toast"
+                    && (command.startsWith("plugins.")
+                        || (page.actionRequestId.length > 0
+                            && requestId === page.actionRequestId)
+                        || (page.refreshRequestId.length > 0
+                            && requestId === page.refreshRequestId)
+                        || (page.pendingRequestId.length > 0
+                            && requestId === page.pendingRequestId))) {
+                const failed = String(event.severity || "") !== "info"
+                if (page.pendingRequestId.length > 0 && page.pendingPlugin.length > 0
+                        && (command === "plugins.switch"
+                            || (!command && requestId === page.pendingRequestId))
+                        && (!requestId || requestId === page.pendingRequestId)) {
+                    page.closeVersions(false)
+                    page.pluginError = String(event.message || "读取插件版本列表失败。")
+                    return
+                }
+                if (command === "plugins.cancelSwitch") return
+                if (page.actionRequestId.length > 0
+                        && (!requestId || requestId === page.actionRequestId
+                            || command === page.actionCommand)) {
+                    page.actionRunning = false
+                    page.actionCommand = ""
+                    page.actionRequestId = ""
+                    page.actionPlugin = ""
+                    page.pluginError = failed ? String(event.message || "插件操作失败。") : ""
+                    page.pluginNotice = failed ? "" : String(event.message || "插件操作已完成。")
+                    return
+                }
+                if (page.refreshRequestId.length > 0
+                        && (!requestId || requestId === page.refreshRequestId
+                            || command === "plugins.refresh")) {
+                    page.refreshing = false
+                    page.refreshRequestId = ""
+                    page.pluginError = failed ? String(event.message || "刷新插件列表失败。") : ""
+                    page.pluginNotice = failed ? "" : String(event.message || "插件列表已刷新。")
+                    return
+                }
+                return
+            }
+            if (type === "toast" && page.settingSaving && page.settingRequestId.length > 0
+                    && (!requestId || requestId === page.settingRequestId)
+                    && (command.length === 0 || command === "settings.setValue")) {
+                const failed = String(event.severity || "") !== "info"
+                page.settingRequestId = ""
+                page.settingSaving = false
+                page.pluginError = failed ? String(event.message || "保存插件自动更新设置失败。") : ""
+                page.pluginNotice = failed ? "" : String(event.message || "插件自动更新设置已保存。")
+                return
+            }
+            if (page.actionRunning && page.actionPlugin.length > 0
+                    && type !== "snapshot" && type !== "progress" && type !== "log"
+                    && type !== "plugins" && type !== "pluginVersions") {
+                if (requestId && requestId !== page.actionRequestId) return
+                if (type === "toast" || command.startsWith("plugins.")) {
+                    const failed = type === "toast"
+                            ? String(event.severity || "") !== "info"
+                            : event.ok === false
+                    page.actionRunning = false
+                    page.actionCommand = ""
+                    page.actionRequestId = ""
+                    page.actionPlugin = ""
+                    page.pluginError = failed ? String(event.message || "插件操作失败。") : ""
+                    page.pluginNotice = failed ? "" : String(event.message || "插件操作已完成。")
+                    return
+                }
             }
             if (type !== "pluginVersions") return
             if (page.pendingPlugin.length === 0 || page.pendingReceived) return
             if (!page.active || page.pendingEnvironmentKey !== page.environmentKey) return
             if (requestId && requestId !== page.pendingRequestId) return
             if (event.profileId && event.profileId !== page.launcherState.currentProfileId) return
+            if (event.ok === false) {
+                page.closeVersions(false)
+                page.pluginError = String(event.message || "读取插件版本列表失败。")
+                return
+            }
             if (String(event.plugin || "") !== page.pendingPlugin) return
             const plugin = page.currentPlugin(page.pendingPlugin)
             if (!plugin || page.pluginSignature(plugin) !== page.pendingSignature) {
@@ -196,8 +439,11 @@ Item {
             }
             page.pendingReceived = true
             page.loadingVersions = false
-            const items = Array.isArray(event.versions)
-                    ? event.versions.filter(function(item) {
+            const rawItems = event.versions !== undefined && event.versions !== null
+                    ? page.launcherState.asList(event.versions)
+                    : page.launcherState.asList(event.references)
+            const items = rawItems
+                    ? rawItems.filter(function(item) {
                           return item && typeof item.name === "string" && item.name.trim().length > 0
                       })
                     : []
@@ -255,18 +501,18 @@ Item {
                         Layout.fillWidth: true
                         theme: page.theme
                         text: page.repository
-                        enabled: !page.blocked && page.pendingPlugin.length === 0
+                        enabled: !page.blocked && !page.busy
                         placeholderText: "https://github.com/owner/comfyui-plugin"
                         Accessible.name: "安装新插件"
-                        onTextEdited: page.repository = text
+                        onTextEdited: { page.repository = text; page.pluginError = "" }
                         Keys.onReturnPressed: page.runAction("install", null)
                     }
                     CjButton {
                         theme: page.theme
                         tone: "primary"
                         text: "安装"
-                        enabled: !page.blocked && page.repository.trim().length > 0
-                                 && page.pendingPlugin.length === 0
+                        enabled: !page.blocked && !page.busy
+                                 && page.repository.trim().length > 0
                         onClicked: page.runAction("install", null)
                     }
                 }
@@ -304,18 +550,14 @@ Item {
                         theme: page.theme
                         accessibleLabel: "打开启动器时自动更新第三方插件"
                         checked: page.launcherState.settings.autoUpdatePlugins !== false
-                        enabled: !page.blocked
-                        onToggled: page.adapter.sendCommand("settings.setValue", {
-                            "scope": "app",
-                            "name": "autoUpdatePlugins",
-                            "value": checked
-                        })
+                        enabled: !page.blocked && !page.busy && !page.settingSaving
+                        onToggled: page.setAutoUpdate(checked)
                     }
                     CjButton {
                         theme: page.theme
                         compact: true
-                        text: "刷新列表"
-                        enabled: !page.blocked && page.pendingPlugin.length === 0
+                        text: page.refreshing ? "刷新中…" : "刷新列表"
+                        enabled: !page.blocked && !page.busy && !page.settingSaving
                         onClicked: page.refreshIfActive()
                     }
                 }
@@ -335,6 +577,15 @@ Item {
                     }
                 }
 
+                Text {
+                    Layout.fillWidth: true
+                    visible: page.pluginNotice.length > 0
+                    text: page.pluginNotice
+                    color: page.theme.success
+                    font.pixelSize: 11
+                    wrapMode: Text.WordWrap
+                }
+
                 Repeater {
                     model: page.sortedPlugins
                     delegate: Rectangle {
@@ -342,6 +593,7 @@ Item {
                         required property var modelData
                         readonly property bool required: page.isRequiredPlugin(modelData)
                         readonly property bool busy: page.pendingPlugin.length > 0
+                                                    || page.actionRunning || page.refreshing
                         Layout.fillWidth: true
                         Layout.preferredHeight: 58
                         radius: 9
@@ -576,7 +828,7 @@ Item {
                     theme: page.theme
                     tone: "primary"
                     text: "确认切换"
-                    enabled: !page.blocked && !page.loadingVersions
+                    enabled: !page.blocked && !page.actionRunning && !page.loadingVersions
                              && page.selectedRevision.length > 0
                     onClicked: page.confirmVersion()
                 }

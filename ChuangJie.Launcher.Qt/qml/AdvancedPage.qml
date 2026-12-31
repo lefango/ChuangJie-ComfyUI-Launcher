@@ -15,6 +15,85 @@ Item {
     signal navigate(string route)
     signal notify(string message)
 
+    property var extensionPages: []
+    property string extensionRequestId: ""
+    property string runningCommandId: ""
+    property string cancelRequestId: ""
+    property string extensionMessage: ""
+    property bool extensionsLoaded: false
+    readonly property bool extensionBusy: extensionRequestId.length > 0
+
+    function runExtension(command, fields) {
+        if (extensionBusy) return
+        extensionRequestId = "extensions-" + Date.now()
+        runningCommandId = String(fields.commandId || "")
+        const payload = Object.assign({ "requestId": extensionRequestId }, fields)
+        extensionMessage = command === "extensions.refresh" ? "正在扫描扩展…" : "正在执行扩展命令…"
+        if (!adapter.sendCommand(command, payload)) {
+            extensionRequestId = ""
+            runningCommandId = ""
+            extensionMessage = "无法提交扩展操作。"
+        }
+    }
+    function cancelExtension() {
+        if (!runningCommandId || cancelRequestId) return
+        cancelRequestId = "extensions-cancel-" + Date.now()
+        extensionMessage = "正在取消扩展命令…"
+        if (!adapter.sendCommand("extensions.cancel", { "requestId": cancelRequestId, "commandId": runningCommandId })) {
+            cancelRequestId = ""
+            extensionMessage = "无法提交取消请求。"
+        }
+    }
+
+    onActiveChanged: {
+        if (active && !extensionsLoaded) runExtension("extensions.refresh", {})
+    }
+    Component.onCompleted: {
+        if (active && !extensionsLoaded) runExtension("extensions.refresh", {})
+    }
+
+    Connections {
+        target: page.adapter
+        function onEventReceived(event) {
+            if (page.cancelRequestId && event.requestId === page.cancelRequestId) {
+                if (event.type === "toast" || (event.type === "extensions.result" && !event.cancelled)) {
+                    page.cancelRequestId = ""
+                    page.extensionMessage = String(event.error || event.message || "等待扩展命令返回结果…")
+                }
+                return
+            }
+            if (!page.extensionBusy || String(event.requestId || "") !== page.extensionRequestId) return
+            if (event.type === "extensions") {
+                if (event.ok) {
+                    page.extensionPages = page.launcherState.asList(event.pages)
+                    page.extensionsLoaded = true
+                    const failed = page.launcherState.asList(event.failures).length
+                    page.extensionMessage = failed > 0 ? failed + " 个扩展加载失败。" : ""
+                } else {
+                    page.extensionMessage = String(event.error || event.message || "加载扩展失败。")
+                }
+            } else if (event.type === "extensions.result") {
+                if (event.cancelled) {
+                    page.extensionMessage = "扩展命令已取消。"
+                } else if (event.ok) {
+                    const result = event.result
+                    const details = result == null ? "" : typeof result === "string" ? result : JSON.stringify(result)
+                    const logs = page.launcherState.asList(event.logs)
+                    page.extensionMessage = logs.length ? logs.join("\n") : details || "扩展命令已完成。"
+                } else {
+                    page.extensionMessage = String(event.error || event.message || "扩展命令失败。")
+                }
+            } else if (event.type === "toast" && event.severity === "error") {
+                page.extensionMessage = String(event.message || "扩展操作失败。")
+            } else {
+                return
+            }
+            page.extensionRequestId = ""
+            page.runningCommandId = ""
+            page.cancelRequestId = ""
+        }
+    }
+
     readonly property var choices: [
         { "name": "device", "label": "生成引擎", "options": [
             ["auto", "由 ComfyUI 自动选择"], ["cuda:0", "CUDA GPU 0"],
@@ -446,7 +525,8 @@ Item {
                         theme: page.theme
                         compact: true
                         text: "刷新扩展"
-                        onClicked: page.adapter.sendCommand("extensions.refresh")
+                        enabled: !page.extensionBusy
+                        onClicked: page.runExtension("extensions.refresh", {})
                     }
                     CjButton {
                         theme: page.theme
@@ -454,19 +534,28 @@ Item {
                         text: "打开扩展目录"
                         onClicked: page.adapter.sendCommand("extensions.open")
                     }
+                    CjButton {
+                        theme: page.theme
+                        compact: true
+                        text: "取消命令"
+                        visible: !!page.runningCommandId
+                        enabled: !page.cancelRequestId
+                        onClicked: page.cancelExtension()
+                    }
                 }
 
                 Text {
                     Layout.fillWidth: true
-                    visible: page.launcherState.extensions.length === 0
-                    text: "尚未加载扩展页面。可将兼容的扩展 DLL 放入启动器扩展目录，重启后再次查看。"
+                    visible: page.extensionMessage.length > 0 || page.extensionPages.length === 0
+                    text: page.extensionMessage || "可将兼容的扩展 DLL 放入启动器扩展目录，再刷新此列表。"
+                    textFormat: Text.PlainText
                     color: page.theme.textMuted
                     font.pixelSize: 11
                     wrapMode: Text.WordWrap
                 }
 
                 Repeater {
-                    model: page.launcherState.extensions
+                    model: page.extensionPages
                     delegate: ColumnLayout {
                         id: extensionPage
                         required property var modelData
@@ -503,7 +592,8 @@ Item {
                                     compact: true
                                     text: String(extensionCommandButton.modelData.title
                                                  || extensionCommandButton.modelData.id || "执行命令")
-                                    onClicked: page.adapter.sendCommand("extensions.execute", {
+                                    enabled: !page.extensionBusy
+                                    onClicked: page.runExtension("extensions.execute", {
                                         "commandId": String(extensionCommandButton.modelData.id || "")
                                     })
                                 }

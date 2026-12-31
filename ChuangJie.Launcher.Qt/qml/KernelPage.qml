@@ -1,6 +1,7 @@
 ﻿pragma ComponentBehavior: Bound
 import QtQuick 6.12
 import QtQuick.Controls 6.12
+import QtQuick.Dialogs 6.12
 import QtQuick.Layouts 6.12
 
 Item {
@@ -17,6 +18,29 @@ Item {
 
     property string selectedRevision: ""
     property bool confirmSwitch: false
+    property string refreshRequestId: ""
+    property string switchRequestId: ""
+    property string installRequestId: ""
+    property bool refreshing: false
+    property bool switching: false
+    property bool installing: false
+    property string kernelFeedback: ""
+    property bool kernelRejected: false
+    property string toolsRequestId: ""
+    property string toolsCommand: ""
+    property bool toolsRunning: false
+    property string versionProfile: ""
+    property var versionOverride: []
+    property bool hasVersionOverride: false
+    property string packageProfile: ""
+    property var packageOverride: []
+    property bool hasPackageOverride: false
+    property string environmentKey: JSON.stringify([
+        String(launcherState.currentProfileId || ""),
+        launcherState.environment ? String(launcherState.environment.comfyPath || "") : "",
+        launcherState.environment ? String(launcherState.environment.pythonPath || "") : "",
+        launcherState.environment ? String(launcherState.environment.gitPath || "") : ""
+    ])
 
     readonly property var tabs: [
         { "id": "versions", "label": "ComfyUI 内核" },
@@ -29,8 +53,15 @@ Item {
                                     || launcherState.launchState === "Starting"
                                     || launcherState.launchState === "Stopping"
     readonly property bool blocked: working || launcherState.running
+    readonly property bool operationRunning: refreshing || switching || installing || toolsRunning
+    readonly property var versionSource: hasVersionOverride
+                                         && versionProfile === String(launcherState.currentProfileId || "")
+                                         ? versionOverride : launcherState.versions
+    readonly property var packageSource: hasPackageOverride
+                                         && packageProfile === String(launcherState.currentProfileId || "")
+                                         ? packageOverride : launcherState.packages
     readonly property var stableList: {
-        const all = launcherState.versions || []
+        const all = launcherState.asList(versionSource)
         const stable = all.filter(function(item) {
             return item && item.kind === "稳定版" && /^v?\d+(\.\d+){1,3}$/.test(String(item.name || ""))
         })
@@ -51,16 +82,81 @@ Item {
 
     function refreshKernel() {
         if (!launcherState.environment || !launcherState.currentProfileId) return
-        adapter.sendCommand("kernel.refresh", { "profileId": launcherState.currentProfileId })
+        if (operationRunning) return
+        refreshing = true
+        kernelFeedback = ""
+        kernelRejected = false
+        refreshRequestId = "kernel-refresh-" + Date.now() + "-"
+                           + Math.floor(Math.random() * 1000000000)
+        if (!adapter.sendCommand("kernel.refresh", {
+            "profileId": launcherState.currentProfileId,
+            "requestId": refreshRequestId
+        })) {
+            refreshing = false
+            refreshRequestId = ""
+            kernelRejected = true
+            kernelFeedback = "未能提交版本列表刷新请求。"
+        }
     }
     function switchKernel() {
-        if (!selectedVersion || blocked || selectedVersion.isCurrent) return
+        if (!selectedVersion || blocked || operationRunning || selectedVersion.isCurrent) return
         const revision = String(selectedVersion.name || "")
+        if (!revision.trim()) {
+            kernelRejected = true
+            kernelFeedback = "所选版本为空，请重新选择。"
+            return
+        }
+        switching = true
+        kernelFeedback = ""
+        kernelRejected = false
+        switchRequestId = "kernel-switch-" + Date.now() + "-"
+                          + Math.floor(Math.random() * 1000000000)
         if (!adapter.sendCommand("kernel.switch", {
                 "revision": revision,
-                "profileId": launcherState.currentProfileId
+                "profileId": launcherState.currentProfileId,
+                "requestId": switchRequestId
             })) {
-            notify("未能提交版本切换。")
+            switching = false
+            switchRequestId = ""
+            kernelRejected = true
+            kernelFeedback = "未能提交版本切换。"
+        }
+    }
+    function installFirst() {
+        if (launcherState.environment || blocked || operationRunning) return
+        installing = true
+        kernelFeedback = ""
+        kernelRejected = false
+        installRequestId = "kernel-install-first-" + Date.now() + "-"
+                           + Math.floor(Math.random() * 1000000000)
+        if (!adapter.sendCommand("kernel.installFirst", {
+            "requestId": installRequestId
+        })) {
+            installing = false
+            installRequestId = ""
+            kernelRejected = true
+            kernelFeedback = "未能开始 ComfyUI 环境初始化。"
+        }
+    }
+    function runTool(command, destination) {
+        if (blocked || operationRunning) return
+        toolsRunning = true
+        toolsCommand = command
+        toolsRequestId = command.replace(/\./g, "-") + "-" + Date.now() + "-"
+                         + Math.floor(Math.random() * 1000000000)
+        kernelFeedback = ""
+        kernelRejected = false
+        const payload = {
+            "profileId": launcherState.currentProfileId,
+            "requestId": toolsRequestId
+        }
+        if (destination) payload.snapshotPath = destination
+        if (!adapter.sendCommand(command, payload)) {
+            toolsRunning = false
+            toolsCommand = ""
+            toolsRequestId = ""
+            kernelRejected = true
+            kernelFeedback = "未能提交环境维护请求。"
         }
     }
     function fmtDate(value) {
@@ -71,9 +167,207 @@ Item {
         return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate())
                 + " " + pad(date.getHours()) + ":" + pad(date.getMinutes())
     }
+    function applyVersions(event) {
+        const raw = event.items !== undefined && event.items !== null
+                ? event.items : event.references
+        versionOverride = launcherState.asList(raw)
+        versionProfile = String(launcherState.currentProfileId || "")
+        hasVersionOverride = true
+    }
+    function applyPackages(event) {
+        if (event.packages === undefined || event.packages === null) return
+        packageOverride = launcherState.asList(event.packages)
+        packageProfile = String(launcherState.currentProfileId || "")
+        hasPackageOverride = true
+    }
+    function resetKernelState() {
+        refreshRequestId = ""
+        switchRequestId = ""
+        installRequestId = ""
+        toolsRequestId = ""
+        toolsCommand = ""
+        refreshing = false
+        switching = false
+        installing = false
+        toolsRunning = false
+        kernelFeedback = ""
+        kernelRejected = false
+        selectedRevision = ""
+        versionProfile = ""
+        versionOverride = []
+        hasVersionOverride = false
+        packageProfile = ""
+        packageOverride = []
+        hasPackageOverride = false
+    }
+    function selectRevision(version) {
+        if (!version || blocked || operationRunning) return
+        selectedRevision = String(version.name || "")
+    }
 
     onActiveChanged: if (active && launcherState.environment && launcherState.currentProfileId) refreshKernel()
     Component.onCompleted: if (active && launcherState.environment && launcherState.currentProfileId) refreshKernel()
+    onEnvironmentKeyChanged: {
+        resetKernelState()
+        if (active && launcherState.environment && launcherState.currentProfileId)
+            Qt.callLater(refreshKernel)
+    }
+    onSelectedRevisionChanged: {
+        kernelFeedback = ""
+        kernelRejected = false
+    }
+
+    Connections {
+        target: page.adapter
+        function onEventReceived(event) {
+            const type = String(event.type || "")
+            const command = String(event.command || "")
+            const requestId = String(event.requestId || "")
+            const matchesRefresh = page.refreshRequestId.length > 0
+                    && (!requestId || requestId === page.refreshRequestId)
+            const matchesSwitch = page.switchRequestId.length > 0
+                    && (!requestId || requestId === page.switchRequestId)
+            const matchesInstall = page.installRequestId.length > 0
+                    && (!requestId || requestId === page.installRequestId)
+            const matchesTools = page.toolsRequestId.length > 0
+                    && (!requestId || requestId === page.toolsRequestId)
+            if (type === "versions" || type === "kernelVersions") {
+                if (event.profileId && String(event.profileId) !== page.launcherState.currentProfileId)
+                    return
+                if (!matchesRefresh && !matchesSwitch && requestId.length > 0) return
+                if (command && command !== "kernel.refresh" && command !== "kernel.switch"
+                        && !matchesRefresh && !matchesSwitch) return
+                if (event.ok === false) {
+                    if (matchesRefresh || command === "kernel.refresh") {
+                        page.refreshing = false
+                        page.refreshRequestId = ""
+                        page.kernelRejected = true
+                        page.kernelFeedback = String(event.message || "刷新版本列表失败。")
+                    } else if (matchesSwitch || command === "kernel.switch") {
+                        page.switching = false
+                        page.switchRequestId = ""
+                        page.kernelRejected = true
+                        page.kernelFeedback = String(event.message || "版本切换失败。")
+                    }
+                    return
+                }
+                page.applyVersions(event)
+                if (matchesRefresh || command === "kernel.refresh") {
+                    page.refreshing = false
+                    page.refreshRequestId = ""
+                    page.kernelRejected = false
+                    page.kernelFeedback = String(event.message || "版本列表已刷新。")
+                }
+                if (matchesSwitch || command === "kernel.switch") {
+                    page.switching = false
+                    page.switchRequestId = ""
+                    page.kernelRejected = false
+                    page.kernelFeedback = String(event.message || "内核版本已切换。")
+                    page.selectedRevision = ""
+                }
+                return
+            }
+            if (type === "packageResult" || type === "packages") {
+                if (event.profileId
+                        && String(event.profileId) !== page.launcherState.currentProfileId)
+                    return
+                if (type === "packages") page.applyPackages(event)
+                if (matchesSwitch || (command === "kernel.switch"
+                                      && (!requestId || requestId === page.switchRequestId))) {
+                    page.switching = false
+                    page.switchRequestId = ""
+                    page.kernelRejected = event.ok === false
+                    page.kernelFeedback = String(event.message || (page.kernelRejected
+                            ? "版本切换失败。" : "内核版本已切换。"))
+                    page.selectedRevision = ""
+                    return
+                }
+                if (matchesTools || (command === page.toolsCommand
+                                     && (!requestId || requestId === page.toolsRequestId))) {
+                    page.toolsRunning = false
+                    page.toolsCommand = ""
+                    page.toolsRequestId = ""
+                    page.kernelRejected = event.ok === false
+                    page.kernelFeedback = String(event.message || (page.kernelRejected
+                            ? "环境维护操作失败。" : "环境维护操作已完成。"))
+                }
+                return
+            }
+            if (type === "environmentCreated" && (matchesInstall
+                    || command === "kernel.installFirst"
+                    || page.installing)) {
+                if (requestId && !matchesInstall) return
+                page.installing = false
+                page.installRequestId = ""
+                page.kernelRejected = event.ok === false
+                page.kernelFeedback = String(event.message || (page.kernelRejected
+                        ? "初始化 ComfyUI 失败。" : "ComfyUI 环境已初始化。"))
+                return
+            }
+            if (type === "toast") {
+                const failed = String(event.severity || "") !== "info"
+                if (matchesRefresh || (command === "kernel.refresh"
+                                       && (!requestId || requestId === page.refreshRequestId))) {
+                    page.refreshing = false
+                    page.refreshRequestId = ""
+                    page.kernelRejected = failed
+                    page.kernelFeedback = String(event.message || (failed
+                            ? "刷新版本列表失败。" : "版本列表已刷新。"))
+                    return
+                }
+                if (matchesSwitch || (command === "kernel.switch"
+                                      && (!requestId || requestId === page.switchRequestId))) {
+                    page.switching = false
+                    page.switchRequestId = ""
+                    page.kernelRejected = failed
+                    page.kernelFeedback = String(event.message || (failed
+                            ? "版本切换失败。" : "内核版本已切换。"))
+                    return
+                }
+                if (matchesInstall || (command === "kernel.installFirst"
+                                       && (!requestId || requestId === page.installRequestId))) {
+                    page.installing = false
+                    page.installRequestId = ""
+                    page.kernelRejected = failed
+                    page.kernelFeedback = String(event.message || (failed
+                            ? "初始化 ComfyUI 失败。" : "ComfyUI 环境已初始化。"))
+                    return
+                }
+                if (matchesTools || (command === page.toolsCommand
+                                     && (!requestId || requestId === page.toolsRequestId))) {
+                    page.toolsRunning = false
+                    page.toolsCommand = ""
+                    page.toolsRequestId = ""
+                    page.kernelRejected = failed
+                    page.kernelFeedback = String(event.message || (failed
+                            ? "环境维护操作失败。" : "环境维护操作已完成。"))
+                }
+                return
+            }
+            if (type === "diagnostics" || type === "environmentSnapshot"
+                    || type === "mirrorResults" || type === "mirrorDone") {
+                if (matchesTools || (command === page.toolsCommand
+                                     && (!requestId || requestId === page.toolsRequestId))
+                        || (requestId.length === 0 && page.toolsRunning)) {
+                    page.toolsRunning = false
+                    page.toolsCommand = ""
+                    page.toolsRequestId = ""
+                    page.kernelRejected = event.ok === false
+                    page.kernelFeedback = String(event.message || (page.kernelRejected
+                            ? "环境维护操作失败。" : "环境维护操作已完成。"))
+                }
+            }
+        }
+    }
+
+    FileDialog {
+        id: exportDialog
+        title: "导出环境快照"
+        fileMode: FileDialog.SaveFile
+        nameFilters: ["JSON 配置快照 (*.json)"]
+        defaultSuffix: "json"
+        onAccepted: page.runTool("environment.exportSnapshot", selectedFile.toString())
+    }
 
     ScrollView {
         id: pageScroll
@@ -114,15 +408,34 @@ Item {
                     visible: !page.launcherState.environment
                     theme: page.theme
                     tone: "primary"
-                    text: "安装并初始化 ComfyUI"
-                    enabled: !page.working && !page.launcherState.running
-                    onClicked: page.adapter.sendCommand("kernel.installFirst")
+                    text: page.installing ? "正在初始化…" : "安装并初始化 ComfyUI"
+                    enabled: !page.working && !page.launcherState.running && !page.operationRunning
+                    onClicked: page.installFirst()
                 }
                 CjButton {
                     theme: page.theme
                     text: "添加本机环境"
-                    enabled: !page.blocked
+                    enabled: !page.blocked && !page.operationRunning
                     onClicked: page.adapter.sendCommand("environment.add")
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                visible: page.kernelFeedback.length > 0
+                Layout.preferredHeight: visible ? kernelFeedbackText.implicitHeight + 22 : 0
+                radius: 10
+                color: page.kernelRejected ? page.theme.dangerSoft : page.theme.panelRaised
+                border.color: page.kernelRejected ? page.theme.danger : page.theme.border
+                border.width: 1
+                Text {
+                    id: kernelFeedbackText
+                    anchors.fill: parent
+                    anchors.margins: 11
+                    text: page.kernelFeedback
+                    color: page.kernelRejected ? page.theme.danger : page.theme.text
+                    font.pixelSize: 11
+                    wrapMode: Text.WordWrap
                 }
             }
 
@@ -155,8 +468,10 @@ Item {
                     CjButton {
                         theme: page.theme
                         compact: true
-                        text: "刷新版本列表"
-                        enabled: !page.working && !!page.launcherState.environment && !!page.launcherState.currentProfileId
+                        text: page.refreshing ? "刷新中…" : "刷新版本列表"
+                        enabled: !page.blocked && !page.operationRunning
+                                 && !!page.launcherState.environment
+                                 && !!page.launcherState.currentProfileId
                         onClicked: page.refreshKernel()
                     }
                 }
@@ -200,8 +515,10 @@ Item {
 
                         MouseArea {
                             anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: page.selectedRevision = String(versionRow.modelData.name || "")
+                            cursorShape: page.blocked || page.operationRunning
+                                         ? Qt.ArrowCursor : Qt.PointingHandCursor
+                            enabled: !page.blocked && !page.operationRunning
+                            onClicked: page.selectRevision(versionRow.modelData)
                         }
                         RowLayout {
                             anchors.fill: parent
@@ -257,8 +574,11 @@ Item {
                     CjButton {
                         theme: page.theme
                         tone: "primary"
-                        text: "切换版本"
-                        enabled: !page.blocked && !!page.selectedVersion && !page.selectedVersion.isCurrent
+                        text: page.switching ? "正在切换…" : "切换版本"
+                        enabled: !page.blocked && !page.operationRunning
+                                 && !!page.selectedVersion
+                                 && !!String(page.selectedVersion.name || "").trim()
+                                 && !page.selectedVersion.isCurrent
                         onClicked: page.confirmSwitch = true
                     }
                 }
@@ -302,7 +622,8 @@ Item {
                     Text {
                         Layout.fillWidth: true
                         text: !page.launcherState.environment ? "未配置环境"
-                              : page.launcherState.packages.length > 0 ? "已读取 · " + page.launcherState.packages.length + " 个软件包" : "待检测"
+                              : page.packageSource.length > 0
+                                ? "已读取 · " + page.packageSource.length + " 个软件包" : "待检测"
                         color: page.theme.text
                         font.pixelSize: 12
                     }
@@ -318,11 +639,11 @@ Item {
                 Flow {
                     Layout.fillWidth: true
                     spacing: 8
-                    CjButton { theme: page.theme; compact: true; text: "环境检查"; enabled: !page.blocked; onClicked: page.adapter.sendCommand("environment.check") }
-                    CjButton { theme: page.theme; compact: true; text: "刷新依赖"; enabled: !page.blocked; onClicked: page.adapter.sendCommand("packages.refresh") }
-                    CjButton { theme: page.theme; compact: true; text: "安装 requirements"; enabled: !page.blocked; onClicked: page.adapter.sendCommand("packages.installRequirements") }
-                    CjButton { theme: page.theme; compact: true; text: "安装内核依赖"; enabled: !page.blocked; onClicked: page.adapter.sendCommand("packages.installCore") }
-                    CjButton { theme: page.theme; compact: true; text: "导出快照"; enabled: !page.blocked; onClicked: page.adapter.sendCommand("environment.exportSnapshot") }
+                    CjButton { theme: page.theme; compact: true; text: "环境检查"; enabled: !page.blocked && !page.operationRunning; onClicked: page.runTool("environment.check") }
+                    CjButton { theme: page.theme; compact: true; text: "导出快照"; enabled: !page.blocked && !page.operationRunning; onClicked: exportDialog.open() }
+                    CjButton { theme: page.theme; compact: true; text: "刷新依赖"; enabled: !page.blocked && !page.operationRunning; onClicked: page.runTool("packages.refresh") }
+                    CjButton { theme: page.theme; compact: true; text: "安装 requirements"; enabled: !page.blocked && !page.operationRunning; onClicked: page.runTool("packages.installRequirements") }
+                    CjButton { theme: page.theme; compact: true; text: "安装内核依赖"; enabled: !page.blocked && !page.operationRunning; onClicked: page.runTool("packages.installCore") }
                     CjButton { theme: page.theme; compact: true; text: "管理镜像源"; onClicked: page.navigate("settings") }
                     CjButton { theme: page.theme; compact: true; text: "打开控制台"; onClicked: page.navigate("console") }
                 }

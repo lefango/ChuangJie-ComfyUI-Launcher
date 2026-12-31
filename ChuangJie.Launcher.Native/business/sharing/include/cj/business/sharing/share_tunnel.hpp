@@ -56,7 +56,8 @@ public:
 
     bool start(const QUrl& origin, const QString& cacheDirectory, const TunnelDistribution& distribution,
         QString* error = nullptr, std::chrono::milliseconds timeout = std::chrono::minutes(2),
-        std::chrono::milliseconds pollInterval = std::chrono::milliseconds(50));
+        std::chrono::milliseconds pollInterval = std::chrono::milliseconds(50),
+        const std::function<bool()>& cancelled = {});
     void stop();
     QUrl address() const;
     bool running() const;

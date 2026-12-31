@@ -27,11 +27,13 @@ public:
     Q_INVOKABLE bool remove(const QString& key);
     Q_INVOKABLE QVariantMap importLegacyJsonFile(const QUrl& fileUrl,
                                                  const QStringList& allowedKeys);
+    Q_INVOKABLE void readLegacyAgentStorage();
 
 signals:
     void valueChanged(const QString& key);
     void storeError(const QString& message);
     void errorChanged();
+    void legacyAgentStorageRead(const QVariantMap& result);
 
 private:
     [[nodiscard]] bool validateKey(const QString& key);
@@ -45,4 +47,5 @@ private:
     QVariantMap m_values;
     QString m_error;
     bool m_loaded = false;
+    bool m_readingLegacyAgents = false;
 };

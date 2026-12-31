@@ -62,8 +62,8 @@ Item {
     property string copiedShareToken: ""
     readonly property var mediaResolver: adapter.mediaBridge
 
-    readonly property var categories: Array.isArray(library.categories) ? library.categories : []
-    readonly property var materials: Array.isArray(library.materials) ? library.materials : []
+    readonly property var categories: launcherState.asList(library.categories)
+    readonly property var materials: launcherState.asList(library.materials)
     readonly property bool ready: initialized && !initializing
     readonly property bool pendingWork: operationQueue.length > 0
     readonly property var currentCategory: {
@@ -115,8 +115,8 @@ Item {
         return chain
     }
     readonly property var shareList: {
-        if (!shareState || !Array.isArray(shareState.shares)) return []
-        const items = shareState.shares.slice().reverse()
+        if (!shareState) return []
+        const items = launcherState.asList(shareState.shares).reverse()
         if (shareFilter === "全部") return items
         return items.filter(function(share) {
             const ended = share.cancelled === true || new Date(String(share.expiresAt || "")).getTime() <= Date.now()
@@ -251,8 +251,9 @@ Item {
     }
     function sendRequest(operation, body, revision, callback) {
         const requestId = newId("materials")
-        const pending = pendingRequests
-        pending[requestId] = { "callback": callback, "command": "materials.request", "resultType": "materials.result" }
+        const pending = Object.assign({}, pendingRequests)
+        pending[requestId] = { "callback": callback, "command": "materials.request",
+                               "resultType": "materials.result", "expires": Date.now() + 120000 }
         pendingRequests = pending
         const payload = {
             "requestId": requestId,
@@ -261,7 +262,7 @@ Item {
         }
         if (revision !== undefined && revision !== null) payload.revision = revision
         if (!adapter.sendCommand("materials.request", payload)) {
-            const next = pendingRequests
+            const next = Object.assign({}, pendingRequests)
             if (Object.prototype.hasOwnProperty.call(next, requestId)) {
                 delete next[requestId]
                 pendingRequests = next
@@ -311,9 +312,9 @@ Item {
         syncError = ""
         requestLibrary(function(ok, result, error) {
             initializing = false
-            initialized = true
+            initialized = ok
             if (!ok) {
-                storageWarning = String(error || "素材库读取失败，请重新打开启动器。")
+                storageWarning = String(error || "素材库读取失败，请刷新重试。")
                 return
             }
             importLegacyIfNeeded()
@@ -614,18 +615,19 @@ Item {
         shareSelection = emptySelection(shareSelection.all !== true)
     }
     function runShare(action, body, callback) {
-        if (shareBusy && action !== "list") return
+        if (shareBusy) return
         shareBusy = true
         shareError = ""
         const requestId = newId("share")
-        const pending = pendingRequests
+        const pending = Object.assign({}, pendingRequests)
         pending[requestId] = {
+            "expires": Date.now() + 180000,
             "callback": function(ok, result, error) {
                 page.shareBusy = false
                 if (ok) {
                     page.shareState = {
                         "defaults": result.defaults || {},
-                        "shares": Array.isArray(result.shares) ? result.shares : [],
+                        "shares": page.launcherState.asList(result.shares),
                         "networkError": result.networkError || ""
                     }
                     page.shareError = String(result.networkError || "")
@@ -644,7 +646,7 @@ Item {
                 "action": action,
                 "body": body || ({})
             }) && Object.prototype.hasOwnProperty.call(pendingRequests, requestId)) {
-            const next = pendingRequests
+            const next = Object.assign({}, pendingRequests)
             delete next[requestId]
             pendingRequests = next
             shareBusy = false
@@ -728,9 +730,42 @@ Item {
     }
     function copyShareUrl(share) {
         if (!share || !share.url) return
-        // Qt's clipboard is not exposed directly to QML; the share URL remains selectable in the list.
+        shareClipboard.text = String(share.url)
+        shareClipboard.selectAll()
+        shareClipboard.copy()
+        shareClipboard.clear()
         copiedShareToken = String(share.token || "")
-        notify("分享地址已显示，可选择复制。")
+        notify("分享地址已复制。")
+    }
+    TextEdit {
+        id: shareClipboard
+        visible: false
+        textFormat: TextEdit.PlainText
+    }
+    function formatUpdatedAt(value) {
+        const time = new Date(String(value || ""))
+        return isNaN(time.getTime()) ? "未知" : Qt.formatDateTime(time, "yyyy-MM-dd HH:mm")
+    }
+    function validList(value) {
+        return !!value && typeof value === "object" && typeof value.length === "number"
+    }
+    Timer {
+        interval: 1000
+        repeat: true
+        running: page.initializing || page.flushing || page.retrying || page.shareBusy
+                 || Object.keys(page.pendingRequests).length > 0
+        onTriggered: {
+            const now = Date.now()
+            for (const id of Object.keys(page.pendingRequests)) {
+                const entry = page.pendingRequests[id]
+                if (entry && entry.expires <= now) {
+                    const next = Object.assign({}, page.pendingRequests)
+                    delete next[id]
+                    page.pendingRequests = next
+                    entry.callback(false, null, "请求超时，请刷新后重试。")
+                }
+            }
+        }
     }
     function shareScopeText(share) {
         if (!share || !share.selection) return ""
@@ -755,17 +790,27 @@ Item {
             const requestId = String(event.requestId || "")
             if (!Object.prototype.hasOwnProperty.call(page.pendingRequests, requestId)) return
             const entry = page.pendingRequests[requestId]
-            const rejected = type === "toast" && event.command === entry.command
-                    && ["unsupported_command", "invalid_payload", "identity_mismatch",
-                        "environment_switching"].indexOf(String(event.code || "")) >= 0
+            const rejected = type === "toast" && event.severity !== "info"
+                && (!event.command || event.command === entry.command)
             if (type !== entry.resultType && !rejected) return
-            const pending = page.pendingRequests
+            const pending = Object.assign({}, page.pendingRequests)
             delete pending[requestId]
             page.pendingRequests = pending
             if (typeof entry.callback !== "function") return
-            if (!rejected && event.ok === true) entry.callback(true, event, "")
-            else entry.callback(false, null, String(event.error || event.message
-                                || (entry.resultType === "shares.result" ? "分享操作失败。" : "素材库操作失败。")))
+            if (rejected || event.ok !== true) {
+                entry.callback(false, null, String(event.error || event.message
+                    || (entry.resultType === "shares.result" ? "分享操作失败。" : "素材库操作失败。")))
+                return
+            }
+            const valid = type === "shares.result" ? page.validList(event.shares)
+                : event.library && page.validList(event.library.categories)
+                  && page.validList(event.library.materials) && Number.isInteger(event.library.revision)
+                  && event.library.revision >= 0
+            if (!valid) {
+                entry.callback(false, null, "服务返回的数据不完整，请刷新后重试。")
+                return
+            }
+            entry.callback(true, event, "")
         }
     }
 
@@ -1594,7 +1639,7 @@ Item {
         visible: page.shareSettingsOpen
         title: "设置分享"
 
-        onClosed: page.shareSettingsOpen = false
+        onClosed: { page.shareSettingsOpen = false; page.sharePassword = "" }
 
         background: Rectangle {
             radius: 14
@@ -1769,8 +1814,7 @@ Item {
                         font.weight: Font.DemiBold
                     }
                     Text {
-                        text: (page.shareState && Array.isArray(page.shareState.shares)
-                               ? page.shareState.shares.length : 0) + " 条记录"
+                        text: (page.shareState ? page.shareState.shares.length : 0) + " 条记录"
                         color: page.theme.textMuted
                         font.pixelSize: 11
                     }
@@ -1778,9 +1822,9 @@ Item {
                 CjButton {
                     theme: page.theme
                     compact: true
-                    text: "刷新记录"
+                    text: page.shareState && page.shareState.networkError ? "重试连接" : "刷新记录"
                     enabled: !page.shareBusy
-                    onClicked: page.runShare("list", {}, null)
+                    onClicked: page.runShare(page.shareState && page.shareState.networkError ? "retry" : "list", {}, null)
                 }
                 CjButton {
                     theme: page.theme
@@ -1884,7 +1928,7 @@ Item {
                                 visible: !!shareRow.modelData.url
                                 theme: page.theme
                                 compact: true
-                                text: page.copiedShareToken === String(shareRow.modelData.token || "") ? "已显示" : "复制提示"
+                                text: page.copiedShareToken === String(shareRow.modelData.token || "") ? "已复制" : "复制链接"
                                 onClicked: page.copyShareUrl(shareRow.modelData)
                             }
                             CjButton {

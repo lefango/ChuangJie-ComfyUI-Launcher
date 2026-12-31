@@ -22,6 +22,25 @@ Item {
     property var selectedOptionId: ""
     property string refreshError: ""
     property string refreshRequestId: ""
+    property string actionRequestId: ""
+    property string actionCommand: ""
+    property string actionFeedback: ""
+    property bool actionRejected: false
+    property bool actionRunning: false
+    property string dataProfile: ""
+    property var dataDetection: null
+    property string dataDetectedAt: ""
+    property bool dataHasCatalog: false
+    property var dataOptions: []
+    property string dataError: ""
+    property bool dataLoading: false
+    property bool hasDataOverride: false
+    property string environmentKey: JSON.stringify([
+        String(launcherState.currentProfileId || ""),
+        launcherState.environment ? String(launcherState.environment.comfyPath || "") : "",
+        launcherState.environment ? String(launcherState.environment.pythonPath || "") : "",
+        launcherState.environment ? String(launcherState.environment.gitPath || "") : ""
+    ])
 
     readonly property var tabs: [
         { "id": "versions", "label": "ComfyUI 内核" },
@@ -37,26 +56,35 @@ Item {
     })
     readonly property var pageData: launcherState.componentPages && launcherState.componentPages[component]
                                       ? launcherState.componentPages[component] : ({})
-    readonly property var detection: pageData.detection && typeof pageData.detection === "object"
-                                     ? pageData.detection : null
+    readonly property var currentData: hasDataOverride && dataProfile === launcherState.currentProfileId
+                                        ? ({ "detection": dataDetection, "detectedAt": dataDetectedAt,
+                                             "hasCatalog": dataHasCatalog, "options": dataOptions,
+                                             "error": dataError, "loading": dataLoading })
+                                        : pageData
+    readonly property var detection: currentData.detection && typeof currentData.detection === "object"
+                                     ? currentData.detection : null
     readonly property string profileId: launcherState.currentProfileId
-    readonly property string componentError: refreshError || String(pageData.error || "")
-    readonly property bool detected: !!detection && !!pageData.detectedAt
+    readonly property string componentError: refreshError || String(currentData.error || "")
+    readonly property bool detected: !!detection && !!currentData.detectedAt
     readonly property bool ready: !launcherState.environmentBlocked && detected
-                                 && !pageData.loading && !componentError && pageData.hasCatalog === true
+                                 && !currentData.loading && !componentError && currentData.hasCatalog === true
+    readonly property bool catalogUnavailable: !currentData.loading && !componentError
+                                               && detected && currentData.hasCatalog === false
     readonly property bool canRollback: launcherState.canRollbackComponents === true && !launcherState.environmentBlocked
+    readonly property bool refreshing: refreshRequestId.length > 0 || currentData.loading === true
     readonly property string blockReason: {
         if (!launcherState.environment || !launcherState.currentProfileId) return "请先选择或添加 ComfyUI 环境。"
         if (launcherState.running || launcherState.launchState === "Starting" || launcherState.launchState === "Stopping") return "请先停止 ComfyUI，再修改组件。"
         if (launcherState.taskBusy) return "请等待当前任务完成。"
         if (componentError) return componentError
-        if (pageData.loading) return "正在更新检测与版本目录，请稍候。"
+        if (currentData.loading) return "正在更新检测与版本目录，请稍候。"
         if (!detected) return "请刷新检测当前环境。"
-        if (pageData.hasCatalog !== true) return "兼容目录尚未验证，请刷新 / 重试后再安装。"
+        if (currentData.hasCatalog === false) return "当前没有可用的组件版本目录，检测结果仍可查看。"
+        if (currentData.hasCatalog !== true) return "兼容目录尚未验证，请刷新 / 重试后再安装。"
         return ""
     }
     readonly property var options: {
-        const list = Array.isArray(pageData.options) ? pageData.options : []
+        const list = launcherState.asList(currentData.options)
         if (component !== "torch") return list
         const seen = {}
         const result = []
@@ -71,13 +99,27 @@ Item {
         }
         return result
     }
-    readonly property var packageList: detection && Array.isArray(detection.packages) ? detection.packages : []
+    readonly property var packageList: detection ? launcherState.asList(detection.packages) : []
+    readonly property var warnings: detection ? launcherState.asList(detection.warnings) : []
     readonly property var filteredPackages: {
         const term = String(searchText || "").trim().toLowerCase()
         if (!term) return packageList
         return packageList.filter(function(item) {
             return (String(item.name || "") + " " + String(item.version || "")).toLowerCase().indexOf(term) >= 0
         })
+    }
+    function applyComponentEvent(event) {
+        const eventDetection = event.detection && typeof event.detection === "object"
+                ? event.detection : null
+        dataProfile = profileId
+        if (eventDetection) dataDetection = eventDetection
+        if (event.detectedAt !== undefined) dataDetectedAt = String(event.detectedAt || "")
+        if (event.hasCatalog !== undefined) dataHasCatalog = event.hasCatalog === true
+        if (event.options !== undefined && event.options !== null)
+            dataOptions = launcherState.asList(event.options)
+        if (event.error !== undefined) dataError = String(event.error || "")
+        dataLoading = false
+        hasDataOverride = true
     }
 
     function isCurrentOption(option) {
@@ -90,8 +132,11 @@ Item {
     }
     function refreshComponent() {
         if (!launcherState.environment || !launcherState.currentProfileId) return
+        if (refreshRequestId.length > 0 || actionRunning) return
         refreshError = ""
-        refreshRequestId = "component-" + component + "-" + Date.now()
+        if (hasDataOverride && dataProfile === profileId) dataLoading = true
+        refreshRequestId = "component-" + component + "-" + Date.now() + "-"
+                           + Math.floor(Math.random() * 1000000000)
         if (!adapter.sendCommand("components.refresh", {
             "component": component,
             "background": true,
@@ -104,11 +149,24 @@ Item {
     }
     function installOption(option) {
         if (!ready || !option || !option.id || isCurrentOption(option)) return
-        adapter.sendCommand("components.install", {
+        if (actionRunning || refreshing) return
+        actionCommand = "components.install"
+        actionRequestId = "component-install-" + component + "-" + Date.now() + "-"
+                          + Math.floor(Math.random() * 1000000000)
+        actionFeedback = ""
+        actionRejected = false
+        actionRunning = true
+        if (!adapter.sendCommand("components.install", {
             "component": component,
             "id": String(option.id),
-            "profileId": launcherState.currentProfileId
-        })
+            "profileId": launcherState.currentProfileId,
+            "requestId": actionRequestId
+        })) {
+            actionRunning = false
+            actionRequestId = ""
+            actionRejected = true
+            actionFeedback = "未能提交组件安装请求。"
+        }
     }
     function packageIssue(value) {
         const trimmed = String(value || "").trim()
@@ -125,15 +183,46 @@ Item {
         if (issue === "torch") { navigate("torch"); notify("torch、torchvision、torchaudio 需要按配套组合管理。"); return }
         if (!ready) { notify(blockReason); return }
         if (issue === "invalid") { notify("请输入单个包名或 name==version，不支持命令参数。"); return }
-        adapter.sendCommand("components.package", {
+        if (actionRunning || refreshing) return
+        actionCommand = "components.package"
+        actionRequestId = "component-package-" + component + "-" + Date.now() + "-"
+                          + Math.floor(Math.random() * 1000000000)
+        actionFeedback = ""
+        actionRejected = false
+        actionRunning = true
+        if (!adapter.sendCommand("components.package", {
             "action": action,
             "package": trimmed,
-            "profileId": launcherState.currentProfileId
-        })
+            "profileId": launcherState.currentProfileId,
+            "requestId": actionRequestId
+        })) {
+            actionRunning = false
+            actionRequestId = ""
+            actionRejected = true
+            actionFeedback = "未能提交依赖操作请求。"
+        }
+    }
+    function rollbackComponents() {
+        if (!canRollback || actionRunning || refreshing) return
+        actionCommand = "components.rollback"
+        actionRequestId = "component-rollback-" + Date.now() + "-"
+                          + Math.floor(Math.random() * 1000000000)
+        actionFeedback = ""
+        actionRejected = false
+        actionRunning = true
+        if (!adapter.sendCommand("components.rollback", {
+            "profileId": launcherState.currentProfileId,
+            "requestId": actionRequestId
+        })) {
+            actionRunning = false
+            actionRequestId = ""
+            actionRejected = true
+            actionFeedback = "未能提交组件恢复请求。"
+        }
     }
     function componentSummary() {
         if (!launcherState.environment || !launcherState.currentProfileId) return "请先选择或添加 ComfyUI 环境"
-        if (!detected) return pageData.loading ? "正在检测当前版本" : "当前版本未检测"
+        if (!detected) return currentData.loading ? "正在检测当前版本" : "当前版本未检测"
         if (component === "python") {
             return detection.pythonVersion ? "可用版本 · 当前启用 " + detection.pythonVersion : "可用版本 · 未检测到当前版本"
         }
@@ -165,8 +254,8 @@ Item {
             ["CUDA 可用", detection.cudaAvailable ? "是" : "否"],
             ["系统 CUDA Toolkit", detection.toolkitVersion || "未检测到"],
             ["显卡驱动", detection.driverVersion || "未检测到"],
-            ["显卡", (detection.gpuNames || []).join(" / ") || "未检测到"],
-            ["GPU 计算能力", (detection.gpuComputeCapabilities || []).join(" / ") || "未检测到"],
+            ["显卡", launcherState.asList(detection.gpuNames).join(" / ") || "未检测到"],
+            ["GPU 计算能力", launcherState.asList(detection.gpuComputeCapabilities).join(" / ") || "未检测到"],
             ["驱动支持 CUDA", detection.driverCuda || "未检测到"]
         ]
     }
@@ -180,21 +269,99 @@ Item {
         initialized = true
         if (active) Qt.callLater(refreshIfActive)
     }
-    onProfileIdChanged: {
+    function resetComponentState() {
         refreshError = ""
         refreshRequestId = ""
         selectedOptionId = ""
+        actionRequestId = ""
+        actionCommand = ""
+        actionFeedback = ""
+        actionRejected = false
+        actionRunning = false
+        hasDataOverride = false
+        dataProfile = ""
+        dataDetection = null
+        dataDetectedAt = ""
+        dataHasCatalog = false
+        dataOptions = []
+        dataError = ""
+        dataLoading = false
+    }
+    onProfileIdChanged: {
+        resetComponentState()
         if (active) Qt.callLater(refreshIfActive)
     }
-    onComponentChanged: { selectedOptionId = ""; searchText = ""; packageDraft = "" }
+    onEnvironmentKeyChanged: {
+        resetComponentState()
+        if (active) Qt.callLater(refreshIfActive)
+    }
+    onComponentChanged: {
+        selectedOptionId = ""
+        searchText = ""
+        packageDraft = ""
+        refreshError = ""
+        actionRequestId = ""
+        actionCommand = ""
+        actionFeedback = ""
+        actionRejected = false
+        actionRunning = false
+        hasDataOverride = false
+        refreshRequestId = ""
+        dataLoading = false
+    }
 
     Connections {
         target: page.adapter
         function onEventReceived(event) {
-            if (page.refreshRequestId && event.type === "toast" && event.command === "components.refresh"
-                    && event.requestId === page.refreshRequestId) {
+            const type = String(event.type || "")
+            const command = String(event.command || "")
+            const requestId = String(event.requestId || "")
+            const matchesRefresh = page.refreshRequestId.length > 0
+                    && (!requestId || requestId === page.refreshRequestId)
+            if (type === "components") {
+                const eventProfile = String(event.profileId || "")
+                const eventComponent = String(event.component || "")
+                if (eventProfile.length > 0 && eventProfile !== page.profileId) return
+                if (eventComponent.length > 0 && eventComponent !== page.component) return
+                if (page.refreshRequestId.length > 0
+                        && (!requestId || requestId === page.refreshRequestId
+                            || command === "components.refresh")) {
+                    page.refreshRequestId = ""
+                    page.refreshError = event.ok === false
+                            ? String(event.error || event.message || "组件检测失败，请刷新重试。")
+                            : ""
+                }
+                page.applyComponentEvent(event)
+                if (page.actionRequestId.length > 0
+                        && (!requestId || requestId === page.actionRequestId
+                            || command === page.actionCommand)) {
+                    page.actionRunning = false
+                    page.actionRequestId = ""
+                    page.actionRejected = event.ok === false
+                    page.actionFeedback = String(event.message
+                            || (page.actionRejected ? "组件操作失败。" : "组件操作已完成。"))
+                    page.actionCommand = ""
+                }
+                return
+            }
+            if (type === "toast" && page.actionRequestId.length > 0
+                    && (!requestId || requestId === page.actionRequestId
+                        || command === page.actionCommand)) {
+                const failed = String(event.severity || "") !== "info"
+                page.actionRunning = false
+                page.actionRequestId = ""
+                page.actionCommand = ""
+                page.actionRejected = failed
+                page.actionFeedback = String(event.message
+                        || (failed ? "组件操作失败。" : "组件操作已完成。"))
+                return
+            }
+            if (page.refreshRequestId && event.type === "toast"
+                    && (command === "components.refresh" || matchesRefresh)) {
                 page.refreshRequestId = ""
-                page.refreshError = String(event.message || "组件检测失败，请刷新重试。")
+                page.refreshError = String(event.severity || "") === "info"
+                        ? "" : String(event.message || "组件检测失败，请刷新重试。")
+                if (page.hasDataOverride) page.dataLoading = false
             }
         }
     }
@@ -227,11 +394,12 @@ Item {
 
             Rectangle {
                 Layout.fillWidth: true
-                visible: page.pageData.error || page.pageData.loading || page.pageData.hasCatalog === false
+                visible: page.currentData.error || page.refreshError || page.currentData.loading
+                         || page.catalogUnavailable || page.actionFeedback.length > 0
                 Layout.preferredHeight: visible ? statusColumn.implicitHeight + 22 : 0
                 radius: 10
-                color: page.theme.panelRaised
-                border.color: page.theme.border
+                color: page.actionRejected ? page.theme.dangerSoft : page.theme.panelRaised
+                border.color: page.actionRejected ? page.theme.danger : page.theme.border
                 border.width: 1
                 ColumnLayout {
                     id: statusColumn
@@ -240,24 +408,42 @@ Item {
                     spacing: 3
                     Text {
                         Layout.fillWidth: true
-                        visible: page.pageData.loading === true
+                        visible: page.currentData.loading === true
                         text: "正在更新检测与版本目录，已有缓存继续显示。"
                         color: page.theme.textMuted
                         font.pixelSize: 11
                     }
                     Text {
                         Layout.fillWidth: true
-                        visible: !!page.pageData.error
-                        text: page.pageData.error ? "加载失败：" + page.pageData.error + "。请点击“刷新列表”重试。" : ""
+                        visible: !!page.currentData.error
+                        text: page.currentData.error ? "加载失败：" + page.currentData.error + "。请点击“刷新列表”重试。" : ""
                         color: page.theme.danger
                         font.pixelSize: 11
                         wrapMode: Text.WordWrap
                     }
                     Text {
                         Layout.fillWidth: true
-                        visible: page.pageData.hasCatalog === false && page.options.length > 0
-                        text: "兼容目录尚未验证，历史选项仅供查看，请刷新后再安装。"
+                        visible: page.refreshError.length > 0
+                        text: page.refreshError.length > 0 ? "加载失败：" + page.refreshError : ""
+                        color: page.theme.danger
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        visible: page.catalogUnavailable
+                        text: page.options.length > 0
+                              ? "当前没有可用的组件版本目录，历史选项仅供查看。"
+                              : "当前没有可用的组件版本目录；已检测并显示当前环境版本。"
                         color: page.theme.textMuted
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        visible: page.actionFeedback.length > 0
+                        text: page.actionFeedback
+                        color: page.actionRejected ? page.theme.danger : page.theme.success
                         font.pixelSize: 11
                         wrapMode: Text.WordWrap
                     }
@@ -296,14 +482,16 @@ Item {
                         theme: page.theme
                         compact: true
                         text: "恢复前一环境"
-                        enabled: page.canRollback
-                        onClicked: page.adapter.sendCommand("components.rollback", { "profileId": page.launcherState.currentProfileId })
+                        enabled: page.canRollback && !page.actionRunning && !page.refreshing
+                        onClicked: page.rollbackComponents()
                     }
                     CjButton {
                         theme: page.theme
                         compact: true
-                        text: "刷新列表"
-                        enabled: !!page.launcherState.environment && !!page.launcherState.currentProfileId
+                        text: page.refreshing ? "刷新中…" : "刷新列表"
+                        enabled: !!page.launcherState.environment
+                                 && !!page.launcherState.currentProfileId
+                                 && !page.refreshing && !page.actionRunning
                         onClicked: page.refreshComponent()
                     }
                 }
@@ -340,9 +528,9 @@ Item {
                     visible: page.options.length === 0
                     theme: page.theme
                     title: page.componentError ? "获取版本失败"
-                           : page.pageData.loading ? "正在加载检测与可用版本。"
-                           : page.pageData.hasCatalog ? "无适用版本。"
-                           : "尚未获取可用版本。"
+                           : page.currentData.loading ? "正在加载检测与可用版本。"
+                           : page.currentData.hasCatalog ? "无适用版本。"
+                           : "当前没有可用的组件版本目录。"
                     detail: page.componentError
                 }
 
@@ -369,7 +557,8 @@ Item {
 
                         MouseArea {
                             anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
+                            cursorShape: page.actionRunning ? Qt.ArrowCursor : Qt.PointingHandCursor
+                            enabled: !page.actionRunning
                             onClicked: page.selectedOptionId = String(optionRow.modelData.id || "")
                         }
                         RowLayout {
@@ -412,7 +601,9 @@ Item {
                                 compact: true
                                 tone: optionRow.current ? "ghost" : "outline"
                                 text: optionRow.current ? "当前" : (page.component === "torch" ? "安装" : "安装 / 切换")
-                                enabled: page.ready && !optionRow.current && !!optionRow.modelData.id
+                                enabled: page.ready && !optionRow.current
+                                         && !!optionRow.modelData.id && !page.actionRunning
+                                         && !page.refreshing
                                 onClicked: page.installOption(optionRow.modelData)
                             }
                         }
@@ -434,10 +625,10 @@ Item {
                 }
                 Text {
                     Layout.fillWidth: true
-                    text: page.pageData.error ? "加载失败：" + page.pageData.error + "。保留有效缓存，请点击刷新 / 重试。"
-                          : page.detected ? "最近检测（缓存）：" + String(page.pageData.detectedAt || "")
+                    text: page.currentData.error ? "加载失败：" + page.currentData.error + "。保留有效缓存，请点击刷新 / 重试。"
+                          : page.detected ? "最近检测（缓存）：" + String(page.currentData.detectedAt || "")
                           : "检测尚未完成，不能作为当前安装状态。"
-                    color: page.pageData.error ? page.theme.danger : page.theme.textMuted
+                    color: page.currentData.error ? page.theme.danger : page.theme.textMuted
                     font.pixelSize: 11
                     wrapMode: Text.WordWrap
                 }
@@ -480,9 +671,8 @@ Item {
                 }
                 Text {
                     Layout.fillWidth: true
-                    visible: page.detected && page.detection && Array.isArray(page.detection.warnings)
-                             && page.detection.warnings.length > 0
-                    text: page.detection && Array.isArray(page.detection.warnings) ? page.detection.warnings.join("\n") : ""
+                    visible: page.detected && page.warnings.length > 0
+                    text: page.warnings.join("\n")
                     color: page.theme.textMuted
                     font.pixelSize: 11
                     wrapMode: Text.WordWrap

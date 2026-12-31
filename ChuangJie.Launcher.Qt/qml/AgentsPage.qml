@@ -49,6 +49,14 @@ Item {
     property string pickerRequestId: ""
     property string pickerOperation: ""
     property string workspaceError: ""
+    property bool workspaceReady: false
+    property bool uiStateLoaded: false
+    property bool legacyMigrated: false
+    property bool readingLegacyBrowser: false
+    property string legacyBrowserError: ""
+    property string storeRequestId: ""
+    property var storeCallback: null
+    property var unsavedMessage: null
     property string templateError: ""
     property string templateDraftId: ""
     property string templateDraftName: ""
@@ -83,9 +91,15 @@ Item {
             if (String(conversations[index].id || "") === activeId) return conversations[index]
         return null
     }
-    readonly property var activeMessages: activeConversation && Array.isArray(activeConversation.messages)
-                                            ? activeConversation.messages : []
+    readonly property var activeMessages: {
+        const messages = launcherState.asList(activeConversation && activeConversation.messages)
+        if (unsavedMessage && unsavedMessage.conversationId === activeId
+                && !messages.some(function(item) { return item.id === unsavedMessage.message.id }))
+            return messages.concat([unsavedMessage.message])
+        return messages
+    }
     readonly property bool busy: pendingConversationId.length > 0
+    readonly property bool writing: storeRequestId.length > 0 || readingLegacyBrowser
     readonly property bool pendingHere: busy && pendingConversationId === activeId
     readonly property string assistantName: activeConfig
             ? String(activeConfig.name || activeConfig.model || "在线模型") : "未连接模型"
@@ -123,9 +137,6 @@ Item {
     function newId(prefix) {
         return prefix + "-" + Date.now() + "-" + Math.floor(Math.random() * 1000000000)
     }
-    function clone(value) {
-        return JSON.parse(JSON.stringify(value === undefined ? null : value))
-    }
     function timestamp(value, fallback) {
         const parsed = Number(value)
         return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
@@ -149,10 +160,10 @@ Item {
         }
     }
     function normalizeConversation(raw) {
-        if (!raw || typeof raw !== "object" || !Array.isArray(raw.messages)) return null
+        if (!raw || typeof raw !== "object") return null
         const messages = []
-        for (let index = 0; index < raw.messages.length; ++index) {
-            const message = normalizeMessage(raw.messages[index])
+        for (const entry of launcherState.asList(raw.messages)) {
+            const message = normalizeMessage(entry)
             if (message) messages.push(message)
         }
         if (messages.length === 0) return null
@@ -176,10 +187,10 @@ Item {
     function loadWorkspace() {
         const fallback = { "conversations": [], "activeId": "" }
         const raw = launcherState.localStore ? launcherState.readLocal("chuangjie.agents.workspace.v1", fallback) : fallback
-        if (!raw || typeof raw !== "object" || !Array.isArray(raw.conversations)) return fallback
+        if (!raw || typeof raw !== "object") return fallback
         const list = []
-        for (let index = 0; index < raw.conversations.length; ++index) {
-            const item = normalizeConversation(raw.conversations[index])
+        for (const entry of launcherState.asList(raw.conversations)) {
+            const item = normalizeConversation(entry)
             if (item) list.push(item)
         }
         list.sort(function(left, right) { return Number(right.updatedAt) - Number(left.updatedAt) })
@@ -190,17 +201,84 @@ Item {
         if (!found) active = ""
         return { "conversations": list, "activeId": active }
     }
-    function persistWorkspace() {
-        if (!launcherState.localStore) {
-            workspaceError = "本地状态存储不可用，对话仅保留在当前页面。"
-            return false
-        }
-        const ok = launcherState.writeLocal("chuangjie.agents.workspace.v1", {
-            "conversations": conversations,
-            "activeId": activeId
+    function saveWorkspaceUi() {
+        if (!uiStateLoaded) return
+        const ok = launcherState.writeLocal("chuangjie.agents.ui.v1", {
+            "activeId": activeId,
+            "draft": draft,
+            "legacyMigrated": legacyMigrated,
+            "unsavedMessage": unsavedMessage
         })
-        workspaceError = ok ? "" : "对话保存失败：" + String(launcherState.localStore.error || "无法写入本地状态文件。")
-        return ok
+        if (!ok && !workspaceError)
+            workspaceError = "无法保存智能体草稿：" + String(launcherState.localStore.error || "无法写入本地状态文件。")
+    }
+    function sendStore(command, body, callback) {
+        if (writing) return
+        const request = newId("agents-store")
+        body.requestId = request
+        storeCallback = callback
+        storeRequestId = request
+        if (!adapter.sendCommand(command, body) && storeRequestId === request)
+            finishStore({ "ok": false, "error": "无法提交智能体数据请求。" })
+    }
+    function finishStore(event) {
+        const callback = storeCallback
+        storeCallback = null
+        storeRequestId = ""
+        if (callback) callback(event)
+    }
+    function applyWorkspace(result, preferredId) {
+        const workspace = result.workspace || {}
+        conversations = launcherState.asList(workspace.conversations).sort(function(left, right) {
+            return Number(right.updatedAt) - Number(left.updatedAt)
+        })
+        promptTemplates = launcherState.asList(result.templates)
+        const chosen = preferredId === null ? String(workspace.activeId || "") : preferredId
+        activeId = conversations.some(function(item) { return item.id === chosen }) ? chosen : ""
+        workspaceError = ""
+        workspaceReady = true
+    }
+    function loadNativeWorkspace() {
+        if ((workspaceReady && legacyMigrated) || writing || busy || !uiStateLoaded) return
+        if (legacyMigrated) {
+            finishWorkspaceLoad({})
+            return
+        }
+        readingLegacyBrowser = true
+        legacyBrowserError = ""
+        launcherState.localStore.readLegacyAgentStorage()
+    }
+    function finishWorkspaceLoad(browser) {
+        const oldWorkspace = loadWorkspace()
+        const oldTemplates = loadTemplates()
+        const ui = launcherState.readLocal("chuangjie.agents.ui.v1", {}) || {}
+        const browserWorkspace = browser.workspace || {}
+        const browserTemplates = launcherState.asList(browser.templates)
+        const preferredId = typeof ui.activeId === "string" ? ui.activeId
+                          : oldWorkspace.activeId || String(browserWorkspace.activeId || "") || null
+        const previousConversations = oldWorkspace.conversations.concat(launcherState.asList(browserWorkspace.conversations))
+        const previousTemplates = oldTemplates.concat(browserTemplates)
+        const migrate = !legacyMigrated && (previousConversations.length || previousTemplates.length)
+        const command = migrate ? "ai.agents.importLocalStorage" : "ai.agents.exportLocalStorage"
+        const body = migrate ? { "workspace": { "conversations": previousConversations, "activeId": preferredId || "" },
+                                 "templates": previousTemplates } : {}
+        sendStore(command, body, function(event) {
+            if (event.ok !== true) {
+                workspaceError = String(event.error || "无法读取智能体工作区。")
+                return
+            }
+            applyWorkspace(event, preferredId)
+            legacyMigrated = !legacyBrowserError
+            saveWorkspaceUi()
+            if (Number(event.skipped || 0) > 0)
+                notify("旧版智能体数据已导入，跳过 " + event.skipped + " 个重复或无效条目。")
+            if (unsavedMessage) saveReply()
+        })
+    }
+    function applyConversation(conversation) {
+        const next = conversations.filter(function(item) { return item.id !== conversation.id })
+        next.unshift(conversation)
+        conversations = next
     }
     function normalizeTemplate(raw) {
         if (!raw || typeof raw !== "object") return null
@@ -218,28 +296,16 @@ Item {
     function loadTemplates() {
         const raw = launcherState.localStore
                 ? launcherState.readLocal("chuangjie.agents.prompt-templates.v1", []) : []
-        if (!Array.isArray(raw)) return []
         const list = []
-        for (let index = 0; index < raw.length && list.length < 100; ++index) {
-            const item = normalizeTemplate(raw[index])
+        for (const entry of launcherState.asList(raw)) {
+            if (list.length === 100) break
+            const item = normalizeTemplate(entry)
             if (item) list.push(item)
         }
         return list
     }
-    function persistTemplates(next) {
-        if (!launcherState.localStore) {
-            templateError = "本地状态存储不可用，无法保存提示词模板。"
-            return false
-        }
-        if (next.length > 100) {
-            templateError = "提示词模板最多保存 100 个。"
-            return false
-        }
-        const ok = launcherState.writeLocal("chuangjie.agents.prompt-templates.v1", next)
-        templateError = ok ? "" : "模板保存失败：" + String(launcherState.localStore.error || "无法写入本地状态文件。")
-        return ok
-    }
     function saveTemplate() {
+        if (!workspaceReady || writing || busy) return
         const name = templateDraftName.trim()
         const category = templateDraftCategory.trim()
         const content = templateDraftContent
@@ -255,24 +321,17 @@ Item {
             templateError = "模板内容必填，且不能超过 20,000 个字符。"
             return
         }
-        const next = promptTemplates.slice()
-        if (templateEditing && templateDraftId.length > 0) {
-            let found = false
-            for (let index = 0; index < next.length; ++index)
-                if (next[index].id === templateDraftId) {
-                    next[index] = { "id": templateDraftId, "name": name, "category": category, "content": content }
-                    found = true
-                    break
-                }
-            if (!found) next.push({ "id": templateDraftId, "name": name, "category": category, "content": content })
-        } else {
-            if (next.length >= 100) {
-                templateError = "提示词模板最多保存 100 个。"
+        const id = templateEditing && templateDraftId ? templateDraftId : newId("template")
+        sendStore("ai.templates.save", { "template": { "id": id, "name": name,
+                                                       "category": category, "content": content } }, function(event) {
+            if (event.ok !== true || !event.template) {
+                templateError = String(event.error || "模板保存失败。")
                 return
             }
-            next.push({ "id": newId("template"), "name": name, "category": category, "content": content })
-        }
-        if (persistTemplates(next)) {
+            const next = promptTemplates.slice()
+            const index = next.findIndex(function(item) { return item.id === id })
+            if (index >= 0) next[index] = event.template
+            else next.push(event.template)
             promptTemplates = next
             templateDraftId = ""
             templateDraftName = ""
@@ -280,7 +339,7 @@ Item {
             templateDraftContent = ""
             templateEditing = false
             templateError = ""
-        }
+        })
     }
     function editTemplate(template) {
         if (!template) return
@@ -292,9 +351,14 @@ Item {
         templateError = ""
     }
     function deleteTemplate(id) {
-        const next = promptTemplates.filter(function(item) { return String(item.id) !== String(id) })
-        if (persistTemplates(next)) {
-            promptTemplates = next
+        if (!workspaceReady || writing || busy) return
+        sendStore("ai.templates.delete", { "id": String(id) }, function(event) {
+            if (event.ok !== true) {
+                templateError = String(event.error || "模板删除失败。")
+                return
+            }
+            promptTemplates = promptTemplates.filter(function(item) { return String(item.id) !== String(id) })
+            templateError = ""
             if (selectedTemplateId === String(id)) selectedTemplateId = ""
             if (templateDraftId === String(id)) {
                 templateEditing = false
@@ -303,7 +367,7 @@ Item {
                 templateDraftCategory = ""
                 templateDraftContent = ""
             }
-        }
+        })
     }
     function requestAiConfigs() {
         if (configsLoading) return
@@ -317,9 +381,6 @@ Item {
             configRequestId = ""
         }
     }
-    function requestConfigsIfActive() {
-        if (active && !configsLoaded && !configsLoading) requestAiConfigs()
-    }
     function normalizeAiConfig(raw) {
         if (!raw || typeof raw !== "object") return null
         const id = String(raw.id || "").trim()
@@ -332,113 +393,129 @@ Item {
             "apiKeySet": raw.apiKeySet === true,
             "timeout": Number(raw.timeout || 30),
             "maxTokens": Number(raw.maxTokens || 2048),
-            "temperature": Number(raw.temperature || 0.7),
+            "temperature": Number(raw.temperature ?? 0.7),
             "systemPrompt": String(raw.systemPrompt || ""),
             "enabled": raw.enabled !== false
         }
     }
     function requestAiChat() {
         const text = draft.trim()
-        if (!text || busy || !activeConfig) return
+        if (!text || busy || writing || !workspaceReady || unsavedMessage || !activeConfig) return
         const createdAt = Date.now()
-        const userMessage = {
-            "id": newId("msg"),
-            "role": "user",
-            "content": text,
-            "createdAt": createdAt
-        }
-        const targetId = activeConversation ? activeConversation.id : newId("conv")
-        const nextConversations = clone(conversations)
-        let target = null
-        for (let index = 0; index < nextConversations.length; ++index)
-            if (nextConversations[index].id === targetId) target = nextConversations[index]
-        if (target) {
-            target.messages = target.messages.concat([userMessage])
-            target.updatedAt = createdAt
-            if (!target.title.trim()) target.title = conversationTitle(text)
-        } else {
-            target = {
-                "id": targetId,
-                "title": conversationTitle(text),
-                "messages": [userMessage],
-                "createdAt": createdAt,
-                "updatedAt": createdAt
-            }
-            nextConversations.unshift(target)
-        }
-        conversations = nextConversations
-        activeId = targetId
-        draft = ""
+        const userMessage = { "id": newId("msg"), "role": "user", "content": text, "createdAt": createdAt }
+        const existing = activeConversation
+        const targetId = existing ? existing.id : newId("conv")
+        const command = existing ? "ai.agents.message" : "ai.agents.save"
+        const body = existing ? { "conversationId": targetId, "message": userMessage }
+            : { "conversation": { "id": targetId, "title": conversationTitle(text),
+                                  "messages": [userMessage], "createdAt": createdAt, "updatedAt": createdAt } }
         pendingConversationId = targetId
         pendingModelId = String(activeConfig.id || "")
         pendingPrompt = text
         pendingTemplatePrompt = selectedPromptTemplate ? String(selectedPromptTemplate.content || "") : ""
-        lastStats = null
-        selectedMaterials = []
-        persistWorkspace()
-
+        sendStore(command, body, function(event) {
+            if (event.ok !== true || !event.conversation) {
+                workspaceError = String(event.error || "无法保存对话消息。")
+                clearPendingChat()
+                return
+            }
+            applyConversation(event.conversation)
+            activeId = targetId
+            draft = ""
+            lastStats = null
+            selectedMaterials = []
+            workspaceError = ""
+            saveWorkspaceUi()
+            sendChat(event.conversation)
+        })
+    }
+    function clearPendingChat() {
+        pendingConversationId = ""
+        pendingRequestId = ""
+        pendingModelId = ""
+        pendingPrompt = ""
+        pendingTemplatePrompt = ""
+    }
+    function sendChat(target) {
         const history = []
-        for (let index = 0; index < target.messages.length; ++index) {
-            const message = target.messages[index]
+        for (const message of launcherState.asList(target.messages)) {
             if (message.role === "user" || message.role === "assistant")
                 history.push({ "role": message.role, "content": message.content })
         }
         const requestIdValue = newId("agents-chat")
         pendingRequestId = requestIdValue
-        const payload = {
-            "configId": pendingModelId,
-            "messages": history,
-            "requestId": requestIdValue
+        const payload = { "configId": pendingModelId, "messages": history, "requestId": requestIdValue }
+        if (pendingTemplatePrompt.trim()) payload.templatePrompt = pendingTemplatePrompt
+        if (!adapter.sendCommand("ai.chat", payload) && pendingRequestId === requestIdValue)
+            finishChat({ "ok": false, "error": "无法提交 AI 对话请求。" })
+    }
+    function finishChat(event) {
+        const targetId = pendingConversationId
+        const originalPrompt = pendingPrompt
+        clearPendingChat()
+        if (!targetId) return
+        if (event.ok !== true && activeId === targetId) draft = originalPrompt
+        if (event.ok === true && activeId === targetId) {
+            const tokens = Number(event.completionTokens || 0)
+            const elapsed = Number(event.elapsedMs || 0)
+            lastStats = { "conversationId": targetId, "tokens": tokens, "elapsedMs": elapsed,
+                          "tokensPerSecond": elapsed > 0 ? tokens / (elapsed / 1000) : 0,
+                          "estimated": event.tokensEstimated === true }
         }
-        if (pendingTemplatePrompt.trim().length > 0) payload.templatePrompt = pendingTemplatePrompt
-        if (!adapter.sendCommand("ai.chat", payload)) {
-            const errorMessage = {
-                "id": newId("msg"),
-                "role": "error",
-                "content": "请求失败：未能提交 AI 对话请求。",
-                "createdAt": Date.now()
+        unsavedMessage = { "conversationId": targetId, "message": {
+            "id": newId("msg"), "role": event.ok === true ? "assistant" : "error",
+            "content": event.ok === true ? String(event.content || "模型返回了空回复。")
+                     : "生成失败：" + String(event.error || "模型服务未返回错误详情。"),
+            "createdAt": Date.now()
+        } }
+        saveWorkspaceUi()
+        saveReply()
+    }
+    function saveReply() {
+        if (!workspaceReady || writing || !unsavedMessage) return
+        const reply = unsavedMessage
+        sendStore("ai.agents.message", { "conversationId": reply.conversationId, "message": reply.message }, function(event) {
+            if (event.ok !== true || !event.conversation) {
+                workspaceError = "回复保存失败：" + String(event.error || "无法写入对话记录。")
+                return
             }
-            const list = clone(conversations)
-            for (let index = 0; index < list.length; ++index)
-                if (list[index].id === targetId) {
-                    list[index].messages.push(errorMessage)
-                    list[index].updatedAt = errorMessage.createdAt
-                }
-            conversations = list
-            pendingConversationId = ""
-            pendingRequestId = ""
-            draft = text
-            persistWorkspace()
-        }
+            applyConversation(event.conversation)
+            unsavedMessage = null
+            workspaceError = ""
+            saveWorkspaceUi()
+        })
     }
     function newChat() {
-        if (busy) return
+        if (busy || writing) return
         activeId = ""
         draft = ""
         selectedMaterials = []
         selectedTemplateId = ""
         lastStats = null
-        persistWorkspace()
+        saveWorkspaceUi()
     }
     function selectConversation(id) {
-        if (busy || id === activeId) return
+        if (busy || writing || id === activeId) return
         activeId = id
         draft = ""
         selectedMaterials = []
         selectedTemplateId = ""
         lastStats = null
-        persistWorkspace()
+        saveWorkspaceUi()
     }
     function deleteConversation(id) {
-        if (busy) return
-        conversations = conversations.filter(function(item) { return item.id !== id })
-        if (activeId === id) {
-            activeId = ""
-            draft = ""
-            selectedTemplateId = ""
-            lastStats = null
-        }
-        persistWorkspace()
+        if (busy || writing || !workspaceReady) return
+        sendStore("ai.agents.delete", { "id": id }, function(event) {
+            if (event.ok !== true) {
+                workspaceError = String(event.error || "无法删除对话。")
+                return
+            }
+            conversations = conversations.filter(function(item) { return item.id !== id })
+            if (unsavedMessage && unsavedMessage.conversationId === id) unsavedMessage = null
+            if (activeId === id) newChat()
+            workspaceError = ""
+            saveWorkspaceUi()
+        })
     }
     function retryConfigs() {
         requestAiConfigs()
@@ -550,7 +627,8 @@ Item {
                                      : "旧版数据文件读取失败或格式无效。")
             return
         }
-        const values = result.values && typeof result.values === "object" ? result.values : ({})
+        // Convert QVariantList to JSON arrays before validating the imported file.
+        const values = JSON.parse(JSON.stringify(result.values || {}))
         let workspaceRaw = null
         let templatesRaw = null
         if (Object.prototype.hasOwnProperty.call(values, "chuangjie.agents.workspace.v1"))
@@ -620,63 +698,59 @@ Item {
                             + (templates
                                ? "导入 " + normalizedTemplates.length + " 个提示词模板"
                                : "未包含提示词模板")
-                            + "。导入会覆盖当前本地对应数据，请确认后继续。"
+                            + "。导入会保留当前记录，并跳过重复的会话和模板。"
     }
     function confirmLegacyImport() {
-        if (!legacyImportPreview) return
-        if (busy) {
-            legacyImportError = "请等待当前回复完成后再导入。"
-            return
-        }
-        if (!launcherState.localStore) {
-            legacyImportError = "本地状态存储不可用，无法导入。"
-            return
-        }
+        if (!legacyImportPreview || busy || writing || !workspaceReady) return
         const preview = legacyImportPreview
-        let workspaceOk = true
-        let templatesOk = true
-        let workspaceWritten = false
-        let templatesWritten = false
-        if (preview.hasWorkspace) {
-            workspaceOk = launcherState.writeLocal("chuangjie.agents.workspace.v1", preview.workspace)
-            if (workspaceOk) {
-                workspaceWritten = true
-                conversations = clone(preview.workspace.conversations)
-                activeId = String(preview.workspace.activeId || "")
-                workspaceError = ""
-            } else {
-                workspaceError = "旧版会话导入失败：" + String(launcherState.localStore.error || "无法写入本地状态文件。")
+        const body = {}
+        if (preview.hasWorkspace) body.workspace = preview.workspace
+        if (preview.hasTemplates) body.templates = preview.templates
+        sendStore("ai.agents.importLocalStorage", body, function(event) {
+            if (event.ok !== true) {
+                legacyImportError = String(event.error || "导入失败。")
+                return
             }
-        }
-        if (preview.hasTemplates) {
-            templatesOk = launcherState.writeLocal("chuangjie.agents.prompt-templates.v1", preview.templates)
-            if (templatesOk) {
-                templatesWritten = true
-                promptTemplates = clone(preview.templates)
-                selectedTemplateId = ""
-                templateError = ""
-            } else {
-                templateError = "旧版提示词模板导入失败：" + String(launcherState.localStore.error || "无法写入本地状态文件。")
-            }
-        }
-        if (workspaceOk && templatesOk) {
-            const summary = "已导入旧版智能体数据："
-                          + String(workspaceWritten ? preview.workspace.conversations.length : 0) + " 个会话，"
-                          + String(templatesWritten ? preview.templates.length : 0) + " 个提示词模板。"
+            applyWorkspace(event, activeId || preview.workspace.activeId || null)
+            saveWorkspaceUi()
             resetLegacyImport()
-            notify(summary)
-        } else {
-            legacyImportError = "部分数据未能写入，原本地文件已保留；请查看错误信息后重试。"
-        }
+            notify("已导入 " + Number(event.importedConversations || 0) + " 个会话、"
+                   + Number(event.importedTemplates || 0) + " 个模板，跳过 "
+                   + Number(event.skipped || 0) + " 个条目。")
+        })
     }
 
-    onActiveChanged: if (active) Qt.callLater(requestConfigsIfActive)
+    function activatePage() {
+        if (!active) return
+        loadNativeWorkspace()
+        requestAiConfigs()
+    }
+
+    onActiveChanged: if (active) Qt.callLater(activatePage)
     Component.onCompleted: {
-        const workspace = loadWorkspace()
-        conversations = workspace.conversations
-        activeId = workspace.activeId
-        promptTemplates = loadTemplates()
-        if (active) Qt.callLater(requestConfigsIfActive)
+        const ui = launcherState.readLocal("chuangjie.agents.ui.v1", {}) || {}
+        draft = String(ui.draft || "")
+        legacyMigrated = ui.legacyMigrated === true
+        unsavedMessage = ui.unsavedMessage && ui.unsavedMessage.message ? ui.unsavedMessage : null
+        uiStateLoaded = true
+        if (active) Qt.callLater(activatePage)
+    }
+    Component.onDestruction: if (draftSave.running) saveWorkspaceUi()
+
+    Timer {
+        id: draftSave
+        interval: 350
+        onTriggered: page.saveWorkspaceUi()
+    }
+
+    Connections {
+        target: page.launcherState.localStore
+        function onLegacyAgentStorageRead(result) {
+            if (!page.readingLegacyBrowser) return
+            page.readingLegacyBrowser = false
+            if (result.ok !== true) page.legacyBrowserError = String(result.error || "读取旧版智能体数据失败。")
+            page.finishWorkspaceLoad(result)
+        }
     }
 
     Connections {
@@ -684,29 +758,29 @@ Item {
         function onEventReceived(event) {
             const type = String(event.type || "")
             const requestIdValue = String(event.requestId || "")
-            if (type === "toast" && requestIdValue.length > 0
-                    && ["unsupported_command", "invalid_payload", "identity_mismatch",
-                        "environment_switching"].indexOf(String(event.code || "")) >= 0) {
-                if (requestIdValue === page.pendingRequestId) {
-                    page.pendingRequestId = ""
-                    page.pendingConversationId = ""
-                    page.pendingModelId = ""
-                    page.pendingPrompt = ""
-                    page.pendingTemplatePrompt = ""
-                }
+            const rejected = type === "toast" && event.severity === "error"
+            if (requestIdValue && requestIdValue === page.storeRequestId
+                    && (type.indexOf("aiAgent") === 0 || type.indexOf("aiTemplate") === 0 || rejected)) {
+                page.finishStore(rejected ? { "ok": false, "error": event.message } : event)
+                return
+            }
+            if (rejected && requestIdValue.length > 0) {
+                if (requestIdValue === page.pendingRequestId)
+                    page.finishChat({ "ok": false, "error": event.message })
                 if (requestIdValue === page.configRequestId) {
                     page.configRequestId = ""
                     page.configsLoading = false
-                    page.configError = String(event.message || "当前宿主未实现 AI 配置读取。")
+                    page.configError = String(event.message || "AI 配置读取失败。")
                 }
                 if (requestIdValue === page.pickerRequestId) {
                     page.pickerRequestId = ""
                     page.pickerLoading = false
-                    page.pickerError = String(event.message || "当前宿主未实现素材库读取。")
+                    page.pickerError = String(event.message || "素材库读取失败。")
                 }
                 return
             }
-            if (type === "aiConfigs" && requestIdValue.length > 0 && requestIdValue === page.configRequestId) {
+            const savedConfigs = requestIdValue.startsWith("ai-save-") && event.ok === true
+            if (type === "aiConfigs" && requestIdValue && (requestIdValue === page.configRequestId || savedConfigs)) {
                 page.configRequestId = ""
                 page.configsLoading = false
                 if (event.ok !== true) {
@@ -714,11 +788,9 @@ Item {
                     return
                 }
                 const list = []
-                if (Array.isArray(event.configs)) {
-                    for (let index = 0; index < event.configs.length; ++index) {
-                        const config = page.normalizeAiConfig(event.configs[index])
-                        if (config) list.push(config)
-                    }
+                for (const entry of page.launcherState.asList(event.configs)) {
+                    const config = page.normalizeAiConfig(entry)
+                    if (config) list.push(config)
                 }
                 page.aiConfigs = list
                 page.defaultAiId = event.defaultId ? String(event.defaultId) : ""
@@ -726,58 +798,11 @@ Item {
                 page.configError = ""
                 return
             }
-            if (type === "aiChatResult" && requestIdValue === page.pendingRequestId) {
-                const targetId = page.pendingConversationId
-                const originalPrompt = page.pendingPrompt
-                page.pendingRequestId = ""
-                page.pendingConversationId = ""
-                page.pendingModelId = ""
-                page.pendingPrompt = ""
-                page.pendingTemplatePrompt = ""
-                const list = page.clone(page.conversations)
-                let target = null
-                for (let index = 0; index < list.length; ++index)
-                    if (list[index].id === targetId) target = list[index]
-                if (!target) return
-                if (event.ok !== true) {
-                    const errorMessage = {
-                        "id": page.newId("msg"),
-                        "role": "error",
-                        "content": "请求失败：" + String(event.error || "未知错误"),
-                        "createdAt": Date.now()
-                    }
-                    target.messages.push(errorMessage)
-                    target.updatedAt = errorMessage.createdAt
-                    page.conversations = list
-                    if (page.activeId === targetId) page.draft = originalPrompt
-                    page.persistWorkspace()
-                    return
-                }
-                const content = String(event.content || "") || "（空回复）"
-                const assistantMessage = {
-                    "id": page.newId("msg"),
-                    "role": "assistant",
-                    "content": content,
-                    "createdAt": Date.now()
-                }
-                target.messages.push(assistantMessage)
-                target.updatedAt = assistantMessage.createdAt
-                page.conversations = list
-                if (page.activeId === targetId) {
-                    const tokens = Number(event.completionTokens || 0)
-                    const elapsed = Number(event.elapsedMs || 0)
-                    page.lastStats = {
-                        "conversationId": targetId,
-                        "tokens": tokens,
-                        "elapsedMs": elapsed,
-                        "tokensPerSecond": elapsed > 0 ? tokens / (elapsed / 1000) : 0,
-                        "estimated": event.tokensEstimated === true
-                    }
-                }
-                page.persistWorkspace()
+            if (type === "aiChatResult" && requestIdValue && requestIdValue === page.pendingRequestId) {
+                page.finishChat(event)
                 return
             }
-            if (type === "materials.result" && requestIdValue === page.pickerRequestId) {
+            if (type === "materials.result" && requestIdValue && requestIdValue === page.pickerRequestId) {
                 page.pickerRequestId = ""
                 page.pickerLoading = false
                 if (event.ok !== true) {
@@ -785,8 +810,8 @@ Item {
                     return
                 }
                 const library = event.library && typeof event.library === "object" ? event.library : {}
-                page.pickerCategories = Array.isArray(library.categories) ? library.categories : []
-                page.pickerMaterials = Array.isArray(library.materials) ? library.materials : []
+                page.pickerCategories = page.launcherState.asList(library.categories)
+                page.pickerMaterials = page.launcherState.asList(library.materials)
                 page.pickerError = ""
             }
         }
@@ -1057,19 +1082,22 @@ Item {
                 }
             }
 
-            Rectangle {
+            RowLayout {
                 Layout.fillWidth: true
-                visible: page.workspaceError.length > 0
-                Layout.preferredHeight: visible ? workspaceErrorText.implicitHeight + 18 : 0
-                color: page.theme.dangerSoft
+                visible: !!page.workspaceError || !!page.legacyBrowserError || (page.writing && !page.workspaceReady)
                 Text {
-                    id: workspaceErrorText
-                    anchors.fill: parent
-                    anchors.margins: 9
-                    text: page.workspaceError
-                    color: page.theme.danger
+                    Layout.fillWidth: true
+                    text: page.workspaceError || page.legacyBrowserError || "正在读取智能体工作区…"
+                    color: page.workspaceError || page.legacyBrowserError ? page.theme.danger : page.theme.textMuted
                     font.pixelSize: 10
                     wrapMode: Text.WordWrap
+                }
+                CjButton {
+                    theme: page.theme
+                    compact: true
+                    visible: !page.writing && (!page.workspaceReady || !!page.unsavedMessage || !!page.legacyBrowserError)
+                    text: page.workspaceReady && page.unsavedMessage ? "重试保存" : "重试读取"
+                    onClicked: page.workspaceReady && page.unsavedMessage ? page.saveReply() : page.loadNativeWorkspace()
                 }
             }
 
@@ -1305,7 +1333,10 @@ Item {
                             placeholderText: page.activeConfig
                                            ? "输入消息，Enter 发送，Shift+Enter 换行…"
                                            : "请先启用一个在线模型"
-                            onTextEdited: page.draft = text.slice(0, 20000)
+                            onTextEdited: {
+                                page.draft = text.slice(0, 20000)
+                                draftSave.restart()
+                            }
                             Keys.onPressed: function(event) {
                                 if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
                                         && !(event.modifiers & Qt.ShiftModifier)) {
@@ -1318,7 +1349,8 @@ Item {
                             theme: page.theme
                             tone: "primary"
                             text: page.busy ? "生成中…" : "发送"
-                            enabled: !page.busy && page.draft.trim().length > 0 && !!page.activeConfig
+                            enabled: !page.busy && !page.writing && page.workspaceReady && !page.unsavedMessage
+                                     && page.draft.trim().length > 0 && !!page.activeConfig
                             onClicked: page.requestAiChat()
                         }
                     }
@@ -1793,7 +1825,7 @@ Item {
                     theme: page.theme
                     tone: "primary"
                     text: "确认导入并覆盖本地数据"
-                    enabled: page.legacyImportPreview !== null && !page.busy
+                    enabled: page.legacyImportPreview !== null && !page.busy && !page.writing && page.workspaceReady
                     onClicked: page.confirmLegacyImport()
                 }
             }

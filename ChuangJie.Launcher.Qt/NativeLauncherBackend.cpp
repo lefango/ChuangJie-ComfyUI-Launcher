@@ -1,4 +1,7 @@
 #include "NativeLauncherBackend.hpp"
+#include "cj/native/desktop_commands.hpp"
+#include "LauncherUpdate.hpp"
+#include "network_transport.hpp"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -33,6 +36,8 @@ struct NativeLauncherBackend::NativeLibrary
     using InvokeFunction = void* (__cdecl*)(const char*, std::size_t*);
     using FreeFunction = void (__cdecl*)(void*);
     using VersionFunction = std::uint32_t (__cdecl*)();
+    using PollEventFunction = void* (__cdecl*)(std::size_t*);
+    using ShutdownFunction = void (__cdecl*)();
 
     explicit NativeLibrary(const QString& path) : library(path)
     {
@@ -43,8 +48,16 @@ struct NativeLauncherBackend::NativeLibrary
         invokeFunction = reinterpret_cast<InvokeFunction>(library.resolve("cj_launcher_invoke"));
         freeFunction = reinterpret_cast<FreeFunction>(library.resolve("cj_launcher_free"));
         versionFunction = reinterpret_cast<VersionFunction>(library.resolve("cj_launcher_abi_version"));
-        if (invokeFunction == nullptr || freeFunction == nullptr || versionFunction == nullptr) {
-            error = QStringLiteral("Native DLL 缺少 ABI v1 导出函数。");
+        pollEventFunction = reinterpret_cast<PollEventFunction>(library.resolve("cj_launcher_poll_event"));
+        shutdownFunction = reinterpret_cast<ShutdownFunction>(library.resolve("cj_launcher_shutdown"));
+        if (invokeFunction == nullptr || freeFunction == nullptr || versionFunction == nullptr
+            || pollEventFunction == nullptr || shutdownFunction == nullptr) {
+            error = QStringLiteral("Native DLL 缺少 ABI v1 调用、事件或关闭接口。");
+            invokeFunction = nullptr;
+            freeFunction = nullptr;
+            versionFunction = nullptr;
+            pollEventFunction = nullptr;
+            shutdownFunction = nullptr;
             library.unload();
             return;
         }
@@ -54,6 +67,8 @@ struct NativeLauncherBackend::NativeLibrary
             invokeFunction = nullptr;
             freeFunction = nullptr;
             versionFunction = nullptr;
+            pollEventFunction = nullptr;
+            shutdownFunction = nullptr;
         }
     }
 
@@ -78,10 +93,35 @@ struct NativeLauncherBackend::NativeLibrary
         return document.object();
     }
 
+    QJsonObject pollEvent() const
+    {
+        if (pollEventFunction == nullptr || freeFunction == nullptr)
+            return {};
+        std::size_t responseSize = 0;
+        void* response = pollEventFunction(&responseSize);
+        if (response == nullptr)
+            return {};
+        const QByteArray responseBytes(static_cast<const char*>(response),
+                                       static_cast<qsizetype>(responseSize));
+        freeFunction(response);
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(responseBytes, &parseError);
+        return parseError.error == QJsonParseError::NoError && document.isObject()
+            ? document.object() : QJsonObject{};
+    }
+
+    void shutdown()
+    {
+        if (shutdownFunction != nullptr)
+            shutdownFunction();
+    }
+
     QLibrary library;
     InvokeFunction invokeFunction = nullptr;
     FreeFunction freeFunction = nullptr;
     VersionFunction versionFunction = nullptr;
+    PollEventFunction pollEventFunction = nullptr;
+    ShutdownFunction shutdownFunction = nullptr;
     QString error;
 };
 
@@ -282,42 +322,90 @@ QStringList launchArguments(const QJsonObject& launch, const QString& host, int 
 
 } // namespace
 
-NativeLauncherBackend::NativeLauncherBackend(QString dataRoot, QObject* parent)
-    : LauncherBackend(parent), m_dataRoot(QDir::cleanPath(std::move(dataRoot))),
-      m_settingsPath(QDir(m_dataRoot).filePath(QStringLiteral("settings.json"))),
+NativeLauncherBackend::NativeLauncherBackend(cj::native::RoutePaths paths,
+                                             bool skipLauncherUpdateOnce, QObject* parent)
+    : LauncherBackend(parent), m_paths(std::move(paths)),
+      m_dataRoot(m_paths.dataRoot), m_settingsPath(m_paths.settingsPath),
+      m_skipLauncherUpdateOnce(skipLauncherUpdateOnce),
       m_destroying(std::make_shared<std::atomic_bool>(false))
 {
     m_workerPool.setMaxThreadCount(1);
     m_workerPool.setExpiryTimeout(-1);
+    // Preserve the order of writes without queuing ComfyUI stop behind a render or chat.
+    m_businessPool.setMaxThreadCount(1);
+    m_businessPool.setExpiryTimeout(-1);
+    m_corePool.setMaxThreadCount(1);
+    m_corePool.setExpiryTimeout(-1);
     const QString libraryPath = QDir(QCoreApplication::applicationDirPath())
         .filePath(QStringLiteral("ChuangJie.Launcher.Native.dll"));
     m_library = std::make_shared<NativeLibrary>(libraryPath);
     if (m_library->invokeFunction == nullptr) {
-        m_startupError = QStringLiteral("无法加载 Native 后端：%1").arg(m_library->error);
+        m_startupError = QStringLiteral("无法加载 Native 后端：") + m_library->error;
+        return;
+    }
+    const QJsonObject configured = invoke({
+        {QStringLiteral("op"), QStringLiteral("runtime.configure")},
+        {QStringLiteral("applicationDir"), QCoreApplication::applicationDirPath()},
+        {QStringLiteral("dataRoot"), m_dataRoot},
+        {QStringLiteral("installationRoot"), m_paths.installationRoot},
+        {QStringLiteral("appRoot"), m_paths.appRoot},
+        {QStringLiteral("imageLibraryRoot"), m_paths.imageLibraryRoot},
+        {QStringLiteral("extensionsRoot"), m_paths.extensionsRoot},
+    });
+    if (!configured.value(QStringLiteral("ok")).toBool()) {
+        m_startupError = QStringLiteral("无法配置 Native 运行路径：")
+            + configured.value(QStringLiteral("message")).toString(m_library->error);
         return;
     }
     connect(&m_pollTimer, &QTimer::timeout, this, &NativeLauncherBackend::pollSession);
     m_pollTimer.setInterval(350);
+    connect(&m_eventTimer, &QTimer::timeout, this, &NativeLauncherBackend::drainNativeEvents);
+    m_eventTimer.setInterval(50);
+    m_eventTimer.start();
+    m_update = new LauncherUpdate(m_dataRoot, this);
+    connect(m_update, &LauncherUpdate::eventReceived, this, &NativeLauncherBackend::eventReceived);
+    connect(m_update, &LauncherUpdate::downloadRequested, this,
+            &NativeLauncherBackend::requestLauncherUpdateInstall);
+    connect(m_update, &LauncherUpdate::installRequested, this, [this] {
+        if (canApplyUpdateNow()) {
+            if (m_update->launchInstaller()) {
+                requestShutdown();
+            }
+        } else if (!m_shutdownRequested) {
+            m_update->waitForIdle();
+        }
+    });
 }
 
 NativeLauncherBackend::~NativeLauncherBackend()
 {
     m_destroying->store(true);
+    m_eventTimer.stop();
     m_pollTimer.stop();
+    if (m_library && m_library->invokeFunction != nullptr) {
+        (void)m_library->call({{QStringLiteral("op"), QStringLiteral("task.cancelAll")}});
+    }
     m_workerPool.clear();
+    m_businessPool.clear();
+    m_corePool.clear();
     m_workerPool.waitForDone();
-    if (!m_library || m_library->invokeFunction == nullptr || m_sessionId.isEmpty())
-        return;
-    const QString sessionId = m_sessionId;
-    m_library->call({{QStringLiteral("op"), QStringLiteral("launch.stop")},
-                     {QStringLiteral("sessionId"), sessionId}});
-    qint64 cursor = m_logCursor;
-    bool logsOk = false;
-    const QJsonArray ignoredEntries = fetchLogs(m_library, sessionId, cursor, logsOk);
-    Q_UNUSED(ignoredEntries)
-    Q_UNUSED(logsOk)
-    m_library->call({{QStringLiteral("op"), QStringLiteral("launch.release")},
-                     {QStringLiteral("sessionId"), sessionId}});
+    m_businessPool.waitForDone();
+    m_corePool.waitForDone();
+    if (m_library && m_library->invokeFunction != nullptr) {
+        if (!m_sessionId.isEmpty()) {
+            const QString sessionId = m_sessionId;
+            m_library->call({{QStringLiteral("op"), QStringLiteral("launch.stop")},
+                             {QStringLiteral("sessionId"), sessionId}});
+            qint64 cursor = m_logCursor;
+            bool logsOk = false;
+            const QJsonArray ignoredEntries = fetchLogs(m_library, sessionId, cursor, logsOk);
+            Q_UNUSED(ignoredEntries)
+            Q_UNUSED(logsOk)
+            m_library->call({{QStringLiteral("op"), QStringLiteral("launch.release")},
+                             {QStringLiteral("sessionId"), sessionId}});
+        }
+        m_library->shutdown();
+    }
 }
 QString NativeLauncherBackend::label() const { return QStringLiteral("Native C++23 后端"); }
 bool NativeLauncherBackend::ready() const { return m_startupError.isEmpty(); }
@@ -341,6 +429,7 @@ void NativeLauncherBackend::requestSnapshot()
     if (!loadSettings()) return;
     if (m_shutdownRequested) return;
     publishSnapshot();
+    if (!m_skipLauncherUpdateOnce && !m_updateCheckStarted) requestLauncherUpdateCheck();
 }
 
 bool NativeLauncherBackend::loadSettings()
@@ -352,12 +441,14 @@ bool NativeLauncherBackend::loadSettings()
         return false;
     }
     m_settings = response.value(QStringLiteral("settings")).toObject();
+    m_settingsRevision = response.value(QStringLiteral("revision")).toString();
     refreshActiveProfile();
     return true;
 }
 
 void NativeLauncherBackend::refreshActiveProfile()
 {
+    const auto previous = m_profile;
     const QJsonArray profiles = m_settings.value(QStringLiteral("Profiles")).toArray();
     const QString activeId = m_settings.value(QStringLiteral("ActiveProfileId")).toString();
     m_profile = {};
@@ -369,19 +460,48 @@ void NativeLauncherBackend::refreshActiveProfile()
             break;
         }
     }
+    if (previous.value("Id") != m_profile.value("Id")
+        || previous.value("ComfyPath") != m_profile.value("ComfyPath")
+        || previous.value("PythonPath") != m_profile.value("PythonPath")
+        || previous.value("GitPath") != m_profile.value("GitPath")) {
+        m_versions.clear();
+        m_plugins.clear();
+        m_packages.clear();
+        m_componentPages.clear();
+        m_attention.clear();
+        m_diagnostics.clear();
+        m_environmentSnapshot.clear();
+    }
 }
 
 bool NativeLauncherBackend::saveSettings(const QJsonObject& candidate, QString& error)
 {
-    const QJsonObject response = invoke({
+    QJsonObject request{
         {QStringLiteral("op"), QStringLiteral("config.schema.save")},
         {QStringLiteral("path"), m_settingsPath},
         {QStringLiteral("settings"), candidate},
-    });
+    };
+    if (!m_settingsRevision.isEmpty()) {
+        request.insert(QStringLiteral("expectedRevision"), m_settingsRevision);
+    }
+    const QJsonObject response = invoke(request);
     if (!response.value(QStringLiteral("ok")).toBool()) {
+        const QString code = response.value(QStringLiteral("code")).toString();
+        if (code == QStringLiteral("settings_conflict")) {
+            const QJsonObject latest = response.value(QStringLiteral("settings")).toObject();
+            if (!latest.isEmpty()) {
+                m_settings = latest;
+                refreshActiveProfile();
+            }
+            m_settingsRevision = response.value(QStringLiteral("revision")).toString();
+            publishSnapshot();
+            error = QStringLiteral("配置已被其他任务更新，已刷新当前设置，请重试。");
+            return false;
+        }
         error = response.value(QStringLiteral("message")).toString(QStringLiteral("保存启动器配置失败。"));
         return false;
     }
+    m_settingsRevision = response.value(QStringLiteral("revision")).toString();
     error.clear();
     return true;
 }
@@ -488,7 +608,7 @@ void NativeLauncherBackend::publishSnapshot()
     const QString theme = QStringList{QStringLiteral("gold"), QStringLiteral("aurora"),
                                       QStringLiteral("nebula")}.contains(configuredTheme)
         ? configuredTheme : QStringLiteral("gold");
-    const bool busy = m_launchPending || m_releasing || m_launchState == QStringLiteral("Starting")
+    const bool busy = !m_coreQueue.isEmpty() || m_launchPending || m_releasing || m_launchState == QStringLiteral("Starting")
         || m_launchState == QStringLiteral("Stopping");
     const QJsonObject network = m_settings.value(QStringLiteral("Network")).toObject();
     const QVariantMap launchMap{
@@ -524,8 +644,28 @@ void NativeLauncherBackend::publishSnapshot()
             {QStringLiteral("huggingFaceEndpoint"), network.value(QStringLiteral("HuggingFaceEndpoint")).toString()},
         }},
     };
-    const QVariant mirrors = network.value(QStringLiteral("Mirrors")).isObject()
-        ? network.value(QStringLiteral("Mirrors")).toObject().toVariantMap() : QVariantMap{};
+    const QJsonObject configuredMirrors =
+        cj::network::MirrorRouter::configuredChoices(network);
+    QVariantMap mirrors;
+    for (const QString& channel : {QStringLiteral("git"), QStringLiteral("files"),
+                                   QStringLiteral("plugins"), QStringLiteral("launcher"),
+                                   QStringLiteral("kernel"), QStringLiteral("torch"),
+                                   QStringLiteral("cuda"), QStringLiteral("models"),
+                                   QStringLiteral("python"), QStringLiteral("pip")}) {
+        QVariantList sources;
+        for (const cj::network::Source& source :
+             cj::network::MirrorRouter::catalog(channel)) {
+            sources.append(QVariantMap{
+                {QStringLiteral("name"), source.name},
+                {QStringLiteral("key"), source.key},
+            });
+        }
+        mirrors.insert(channel, QVariantMap{
+            {QStringLiteral("choice"),
+             configuredMirrors.value(channel).toString(QStringLiteral("auto"))},
+            {QStringLiteral("sources"), sources},
+        });
+    }
     const QString statusText = !m_status.isEmpty()
         ? m_status
         : (m_profile.isEmpty() ? QStringLiteral("请先添加 ComfyUI 环境。")
@@ -546,19 +686,19 @@ void NativeLauncherBackend::publishSnapshot()
         {QStringLiteral("launchDestination"), settingsMap.value(QStringLiteral("launchDestination"))},
         {QStringLiteral("mirrors"), mirrors},
         {QStringLiteral("tela"), QVariantMap{}},
-        {QStringLiteral("versions"), QVariantList{}},
-        {QStringLiteral("plugins"), QVariantList{}},
-        {QStringLiteral("packages"), QVariantList{}},
-        {QStringLiteral("componentPages"), QVariantMap{}},
-        {QStringLiteral("attention"), QVariant{}},
-        {QStringLiteral("canRollbackComponents"), false},
-        {QStringLiteral("diagnostics"), QVariantList{}},
+        {QStringLiteral("versions"), m_versions},
+        {QStringLiteral("plugins"), m_plugins},
+        {QStringLiteral("packages"), m_packages},
+        {QStringLiteral("componentPages"), m_componentPages},
+        {QStringLiteral("attention"), m_attention},
+        {QStringLiteral("canRollbackComponents"), m_settings.value("PreviousComponents").toObject().contains(profileId)},
+        {QStringLiteral("diagnostics"), m_diagnostics},
         {QStringLiteral("logs"), m_logs},
-        {QStringLiteral("launcherUpdate"), QVariantMap{{QStringLiteral("message"), QStringLiteral("尚未检查")},
-                                                       {QStringLiteral("busy"), false}}},
+        {QStringLiteral("launcherUpdate"), m_update ? m_update->state() : QVariantMap{}},
         {QStringLiteral("requiredPluginName"), QStringLiteral("ComfyUI-ChuangJie")},
         {QStringLiteral("progress"), m_progress},
-        {QStringLiteral("extensions"), QVariantList{}},
+        {QStringLiteral("extensions"), m_extensions},
+        {QStringLiteral("environmentSnapshot"), m_environmentSnapshot},
         {QStringLiteral("backendLabel"), label()},
     };
     emit eventReceived({{QStringLiteral("type"), QStringLiteral("snapshot")}, {QStringLiteral("state"), state}});
@@ -566,13 +706,30 @@ void NativeLauncherBackend::publishSnapshot()
 
 void NativeLauncherBackend::execute(const QString& command, const QVariantMap& payload)
 {
+    if (m_shutdownRequested) return;
     if (command == QStringLiteral("launcher.start")) {
         startLaunch();
         return;
     }
+    if (command == QStringLiteral("launcher.checkUpdate")) {
+        if (!m_update) {
+            emitToast(QStringLiteral("更新服务尚未初始化。"), true,
+                      QStringLiteral("update_unavailable"), command);
+            return;
+        }
+        const QString action = payload.value(QStringLiteral("action"), QStringLiteral("check")).toString();
+        if (action == QStringLiteral("install")) {
+            requestLauncherUpdateInstall();
+        } else {
+            m_update->execute(payload, m_settings);
+        }
+        return;
+    }
     if (command == QStringLiteral("launcher.stop") || command == QStringLiteral("console.stop")) {
-        m_shutdownRequested = false;
         if (m_launchPending) {
+            if (!m_launchRequestId.isEmpty()) {
+                cancelNativeTask(m_launchRequestId, m_launchOperationId);
+            }
             m_stopRequested = true;
             emit eventReceived({{QStringLiteral("type"), QStringLiteral("status")},
                                 {QStringLiteral("message"), QStringLiteral("正在取消 ComfyUI 启动…")},
@@ -744,7 +901,7 @@ void NativeLauncherBackend::execute(const QString& command, const QVariantMap& p
         || command == QStringLiteral("environment.save")
         || command == QStringLiteral("environment.remove")
         || command == QStringLiteral("environment.add")) {
-        const bool blocked = m_launchPending || m_releasing || !m_sessionId.isEmpty()
+        const bool blocked = !m_coreQueue.isEmpty() || m_businessInFlight > 0 || m_launchPending || m_releasing || !m_sessionId.isEmpty()
             || m_running || m_launchState == QStringLiteral("Starting")
             || m_launchState == QStringLiteral("Stopping");
         if (blocked) {
@@ -991,7 +1148,22 @@ void NativeLauncherBackend::execute(const QString& command, const QVariantMap& p
         return;
     }
     if (command == QStringLiteral("console.cancel") || command == QStringLiteral("progress.cancel")) {
+        const QString requestId = payload.value("requestId").toString();
+        const QString operationId = payload.value("operationId").toString();
+        if (!m_coreQueue.isEmpty() && !m_launchPending) {
+            const auto current = requestId.isEmpty() ? m_coreQueue.first() : requestId;
+            if (const auto token = m_coreRequests.value(current)) token->store(true);
+            cancelNativeTask(current, operationId);
+            return;
+        }
+        if (!requestId.isEmpty() || !operationId.isEmpty()) {
+            cancelNativeTask(requestId, operationId);
+            return;
+        }
         if (m_launchPending) {
+            if (!m_launchRequestId.isEmpty()) {
+                cancelNativeTask(m_launchRequestId, m_launchOperationId);
+            }
             m_stopRequested = true;
             emit eventReceived({{QStringLiteral("type"), QStringLiteral("status")},
                                 {QStringLiteral("message"), QStringLiteral("正在取消 ComfyUI 启动…")},
@@ -1011,7 +1183,7 @@ void NativeLauncherBackend::execute(const QString& command, const QVariantMap& p
     }
     if (command == QStringLiteral("folder.open")) {
         const QString folder = payload.value(QStringLiteral("folder")).toString();
-        const QString installationRoot = QDir::cleanPath(QDir(m_dataRoot).absoluteFilePath(QStringLiteral("..")));
+        const QString installationRoot = m_paths.installationRoot;
         QString path;
         if (folder == QStringLiteral("output")) {
             path = QDir(installationRoot).filePath(QStringLiteral("materials/output_images"));
@@ -1038,14 +1210,9 @@ void NativeLauncherBackend::execute(const QString& command, const QVariantMap& p
         return;
     }
     if (command == QStringLiteral("extensions.open")) {
-        const QString installationRoot = QDir::cleanPath(QDir(m_dataRoot).absoluteFilePath(QStringLiteral("..")));
-        const QString path = QDir(installationRoot).filePath(QStringLiteral("extensions"));
+        const QString path = m_paths.extensionsRoot;
         QDir().mkpath(path);
         openFolderPath(path);
-        return;
-    }
-    if (command == QStringLiteral("extensions.refresh") || command == QStringLiteral("patches.refresh")) {
-        publishSnapshot();
         return;
     }
     if (command == QStringLiteral("launcher.openComfy")) {
@@ -1065,9 +1232,37 @@ void NativeLauncherBackend::execute(const QString& command, const QVariantMap& p
     if (command == QStringLiteral("mirrors.save")) {
         const QString id = payload.value(QStringLiteral("id")).toString();
         const QString choice = payload.value(QStringLiteral("choice")).toString();
+        static const QStringList channels = {
+            QStringLiteral("git"), QStringLiteral("files"), QStringLiteral("plugins"),
+            QStringLiteral("launcher"), QStringLiteral("kernel"), QStringLiteral("torch"),
+            QStringLiteral("cuda"), QStringLiteral("models"), QStringLiteral("python"),
+            QStringLiteral("pip"),
+        };
+        bool validChoice = choice == QStringLiteral("auto")
+            || choice == QStringLiteral("official");
+        if (!validChoice && choice.startsWith(QStringLiteral("https://"))) {
+            const QUrl url(choice, QUrl::StrictMode);
+            validChoice = url.isValid() && url.scheme() == QStringLiteral("https")
+                && !url.host().isEmpty() && url.userInfo().isEmpty()
+                && url.query().isEmpty() && url.fragment().isEmpty();
+        }
+        if (!validChoice && channels.contains(id)) {
+            for (const cj::network::Source& source :
+                 cj::network::MirrorRouter::catalog(id)) {
+                if (source.key == choice) {
+                    validChoice = true;
+                    break;
+                }
+            }
+        }
+        if (!channels.contains(id) || !validChoice) {
+            emitToast(QStringLiteral("镜像通道或选项无效。"), true,
+                      QStringLiteral("invalid_payload"), command);
+            return;
+        }
         QJsonObject candidate = m_settings;
         QJsonObject network = candidate.value(QStringLiteral("Network")).toObject();
-        QJsonObject mirrors = network.value(QStringLiteral("Mirrors")).toObject();
+        QJsonObject mirrors = cj::network::MirrorRouter::configuredChoices(network);
         mirrors.insert(id, choice);
         network.insert(QStringLiteral("Mirrors"), mirrors);
         candidate.insert(QStringLiteral("Network"), network);
@@ -1081,13 +1276,319 @@ void NativeLauncherBackend::execute(const QString& command, const QVariantMap& p
         emitToast(QStringLiteral("已保存镜像设置。"), false);
         return;
     }
-    if (command == QStringLiteral("mirrors.test")) {
-        emit eventReceived({{QStringLiteral("type"), QStringLiteral("mirrorRejected")},
-                            {QStringLiteral("message"), QStringLiteral("镜像测速服务尚未接入。")}});
-        rejectUnsupported(command, payload);
+    if (command == QStringLiteral("plugins.cancelSwitch")) {
+        if (const auto token = m_coreRequests.value(m_pluginVersionRequest)) {
+            token->store(true);
+            cancelNativeTask(m_pluginVersionRequest);
+        }
+        return;
+    }
+    if (isNativeCoreCommand(command)) {
+        handleCoreCommand(command, payload);
+        return;
+    }
+    if (command.startsWith(QStringLiteral("ai.")) || command.startsWith(QStringLiteral("tela."))
+        || command == QStringLiteral("lora.request") || command == QStringLiteral("materials.request")
+        || command == QStringLiteral("shares.request") || command == QStringLiteral("output.request")
+        || command == QStringLiteral("models.move")
+        || (command.startsWith(QStringLiteral("extensions.")) && command != QStringLiteral("extensions.open"))) {
+        handleBusinessCommand(command, payload);
         return;
     }
     rejectUnsupported(command, payload);
+}
+
+void NativeLauncherBackend::drainNativeEvents()
+{
+    if (!m_library || m_library->invokeFunction == nullptr) return;
+    for (int count = 0; count < 200; ++count) {
+        const QJsonObject event = m_library->pollEvent();
+        if (event.isEmpty()) break;
+        observeNativeEvent(event);
+        forwardNativeEvent(event);
+    }
+}
+
+void NativeLauncherBackend::observeNativeEvent(const QJsonObject& event)
+{
+    const QString type = event.value(QStringLiteral("type")).toString();
+    if (type == QStringLiteral("versions") || type == QStringLiteral("kernelVersions")) {
+        const QJsonArray items = event.value(QStringLiteral("items")).toArray();
+        if (event.contains(QStringLiteral("items"))) m_versions = items.toVariantList();
+    } else if (type == QStringLiteral("plugins")) {
+        if (event.contains(QStringLiteral("plugins"))) {
+            m_plugins = event.value(QStringLiteral("plugins")).toArray().toVariantList();
+        }
+    } else if (type == QStringLiteral("packages") || type == QStringLiteral("packageResult")) {
+        if (event.contains(QStringLiteral("packages"))) {
+            m_packages = event.value(QStringLiteral("packages")).toArray().toVariantList();
+        }
+    } else if (type == QStringLiteral("components")) {
+        const QString component = event.value(QStringLiteral("component")).toString();
+        if (!component.isEmpty()) {
+            m_componentPages.insert(component, event.toVariantMap());
+        }
+    } else if (type == QStringLiteral("attention")) {
+        m_attention = event.toVariantMap();
+    } else if (type == QStringLiteral("diagnostics")) {
+        if (event.contains(QStringLiteral("items"))) {
+            m_diagnostics = event.value(QStringLiteral("items")).toArray().toVariantList();
+        }
+    } else if (type == QStringLiteral("extensions")) {
+        const QJsonValue extensions = event.value(QStringLiteral("extensions"));
+        if (extensions.isArray()) m_extensions = extensions.toArray().toVariantList();
+    } else if (type == QStringLiteral("mirrorResults")) {
+        const QJsonValue samples = event.value(QStringLiteral("samples"));
+        if (samples.isArray()) m_mirrorSamples = samples.toArray().toVariantList();
+    } else if (type == QStringLiteral("mirrorDone")) {
+        const QJsonValue samples = event.contains(QStringLiteral("samples"))
+            ? event.value(QStringLiteral("samples")) : event.value(QStringLiteral("results"));
+        if (samples.isArray()) m_mirrorSamples = samples.toArray().toVariantList();
+    } else if (type == QStringLiteral("environmentSnapshot")) {
+        m_environmentSnapshot = event.toVariantMap();
+    }
+}
+
+void NativeLauncherBackend::forwardNativeEvent(const QJsonObject& event)
+{
+    if (m_destroying->load()) return;
+    const QString type = event.value(QStringLiteral("type")).toString();
+    if (type == "progress") {
+        const auto id = event.value("requestId").toString();
+        if (!m_coreRequests.contains(id)) return;
+        m_progress = event.toVariantMap();
+        m_progress.insert("operation", id);
+        m_progress.insert("title", event.value("title").toString("处理环境任务"));
+        m_progress.insert("detail", event.value("detail").toString(event.value("message").toString(event.value("stage").toString())));
+        m_progress.insert("cancellable", true);
+        emit eventReceived(m_progress);
+        return;
+    }
+    if (type == QStringLiteral("extension.log") || type == QStringLiteral("log")) {
+        const QString message = event.value("message").toString(event.value("line").toString());
+        if (!message.isEmpty()) {
+            appendLogLines({QJsonObject{{QStringLiteral("text"), message}}});
+        }
+        return;
+    }
+    if (type == QStringLiteral("aiConfigs") && event.value(QStringLiteral("ok")).toBool()
+        && event.value(QStringLiteral("operation")).toString() == QStringLiteral("ai.configs.save")) {
+        if (loadSettings()) publishSnapshot();
+    }
+    emit eventReceived(event.toVariantMap());
+}
+
+void NativeLauncherBackend::handleBusinessCommand(const QString& command,
+                                                  const QVariantMap& payload)
+{
+    if (!ready()) {
+        emitToast(m_startupError, true, QStringLiteral("native_unavailable"), command,
+                  payload.value(QStringLiteral("requestId")).toString());
+        return;
+    }
+    QString requestId;
+    const auto request = nativeRequestEnvelope(command, payload, &requestId);
+
+    // Cancellation must reach the route while the blocking call is still
+    // running, so it bypasses the single-worker queue.
+    if (command == QStringLiteral("tela.cancel") || command == QStringLiteral("extensions.cancel")) {
+        const QJsonObject response = invoke(request);
+        finishBusinessCommand(command, requestId, response);
+        return;
+    }
+
+    ++m_businessInFlight;
+    auto library = m_library;
+    auto destroying = m_destroying;
+    QPointer<NativeLauncherBackend> self(this);
+    m_businessPool.start([library, destroying, self, command, requestId, request, closing = m_closing] {
+        if (destroying->load()) return;
+        const auto response = closing->load() ? QJsonObject{} : library->call(request);
+        if (!self || destroying->load()) return;
+        QMetaObject::invokeMethod(self, [self, command, requestId, response] {
+            if (!self) return;
+            --self->m_businessInFlight;
+            if (!self->m_shutdownRequested) self->finishBusinessCommand(command, requestId, response);
+            self->maybeCompleteShutdown();
+        }, Qt::QueuedConnection);
+    });
+}
+
+bool NativeLauncherBackend::isNativeCoreCommand(const QString& command) const
+{
+    return cj::native::desktopCommands().contains(command);
+}
+
+QJsonObject NativeLauncherBackend::nativeRequestEnvelope(
+    const QString& command, const QVariantMap& payload, QString* requestId) const
+{
+    QString effectiveRequestId = payload.value(QStringLiteral("requestId")).toString();
+    if (effectiveRequestId.isEmpty()) {
+        effectiveRequestId = QUuid::createUuid().toString(QUuid::Id128);
+    }
+    if (requestId != nullptr) *requestId = effectiveRequestId;
+    QJsonObject request{
+        {QStringLiteral("op"), command},
+        {QStringLiteral("requestId"), effectiveRequestId},
+        {QStringLiteral("payload"), QJsonObject::fromVariantMap(payload)},
+    };
+    const QString operationId = payload.value(QStringLiteral("operationId")).toString();
+    if (!operationId.isEmpty()) request.insert(QStringLiteral("operationId"), operationId);
+    QString profileId = payload.value(QStringLiteral("profileId")).toString();
+    if (profileId.isEmpty()) profileId = m_profile.value(QStringLiteral("Id")).toString();
+    if (!profileId.isEmpty()) request.insert(QStringLiteral("profileId"), profileId);
+    return request;
+}
+
+void NativeLauncherBackend::handleCoreCommand(const QString& command,
+                                              const QVariantMap& payload)
+{
+    if (!ready()) {
+        emitToast(m_startupError, true, QStringLiteral("native_unavailable"), command,
+                  payload.value(QStringLiteral("requestId")).toString());
+        return;
+    }
+    QString requestId;
+    QJsonObject request = nativeRequestEnvelope(command, payload, &requestId);
+    request.insert(QStringLiteral("desktop"), true);
+    if (m_coreRequests.contains(requestId)) {
+        emitToast("该请求正在执行。", true, "busy", command, requestId);
+        return;
+    }
+    if (command == "plugins.switch") m_pluginVersionRequest = requestId;
+    if (command == QStringLiteral("plugins.confirmSwitch")
+        && !payload.contains(QStringLiteral("plugin"))) {
+        emitToast(QStringLiteral("缺少待切换插件名称。"), true,
+                  QStringLiteral("invalid_payload"), command, requestId);
+        return;
+    }
+
+    const auto token = std::make_shared<std::atomic_bool>(false);
+    m_coreRequests.insert(requestId, token);
+    m_coreQueue.append(requestId);
+    if (command.startsWith("attention.")) m_attention.insert("loading", true);
+    publishSnapshot();
+    auto library = m_library;
+    auto destroying = m_destroying;
+    QPointer<NativeLauncherBackend> self(this);
+    m_corePool.start([library, destroying, self, command, requestId, request, token] {
+        if (destroying->load()) return;
+        const auto response = token->load()
+            ? QJsonObject{{"ok", false}, {"code", "cancelled"}, {"message", "操作已取消。"}}
+            : library->call(request);
+        if (!self || destroying->load()) return;
+        QMetaObject::invokeMethod(self, [self, command, requestId, response] {
+            if (!self) return;
+            self->finishCoreCommand(command, requestId, response);
+            self->maybeCompleteShutdown();
+        }, Qt::QueuedConnection);
+    });
+}
+
+void NativeLauncherBackend::finishCoreCommand(const QString& command,
+                                              const QString& requestId,
+                                              const QJsonObject& response)
+{
+    drainNativeEvents();
+    m_coreRequests.remove(requestId);
+    m_coreQueue.removeOne(requestId);
+    if (m_pluginVersionRequest == requestId) m_pluginVersionRequest.clear();
+    if (m_shutdownRequested) return;
+    if (m_progress.value("operation").toString() == requestId) emitProgressDone();
+    if (command.startsWith("attention.")) m_attention.insert("loading", false);
+    if (command == "kernel.switch" || command == "kernel.installFirst" || command == "environment.create"
+        || command == "packages.installTorch" || command == "attention.install"
+        || (command.startsWith("components.") && command != "components.refresh")) {
+        if (!loadSettings()) {
+            emitToast("配置刷新失败，请重新加载环境。", true, "settings_reload_failed", command, requestId);
+            return;
+        }
+    }
+    if (response.value("ok").toBool()) observeNativeEvent(response);
+    publishSnapshot();
+    if (response.isEmpty()) {
+        emitToast(QStringLiteral("Native 核心服务未返回有效响应。"), true,
+                  QStringLiteral("native_error"), command, requestId);
+        return;
+    }
+    if (!response.value(QStringLiteral("ok")).toBool()) {
+        const QString message = response.value(QStringLiteral("message")).toString(
+            response.value(QStringLiteral("error")).toString(
+                QStringLiteral("Native 核心请求失败。")));
+        const QString code = response.value(QStringLiteral("code")).toString(
+            QStringLiteral("core_error"));
+        emitToast(message, true, code, command, requestId);
+        return;
+    }
+    forwardNativeEvent(response);
+}
+
+void NativeLauncherBackend::cancelNativeTask(const QString& requestId,
+                                             const QString& operationId)
+{
+    if (!m_library || m_library->invokeFunction == nullptr) return;
+    QJsonObject request{{QStringLiteral("op"), QStringLiteral("task.cancel")}};
+    if (!requestId.isEmpty()) request.insert(QStringLiteral("requestId"), requestId);
+    if (!operationId.isEmpty()) request.insert(QStringLiteral("operationId"), operationId);
+    (void)m_library->call(request);
+}
+
+void NativeLauncherBackend::maybeCompleteShutdown()
+{
+    if (!m_shutdownRequested || m_shutdownEmitted) return;
+    if (!m_coreQueue.isEmpty() || m_businessInFlight > 0 || m_launchPending
+        || !m_sessionId.isEmpty() || m_releasing) {
+        return;
+    }
+    m_shutdownEmitted = true;
+    emit shutdownComplete();
+}
+
+void NativeLauncherBackend::finishBusinessCommand(const QString& command,
+                                                  const QString& requestId,
+                                                  const QJsonObject& response)
+{
+    // The route queues typed results before returning. Process those before any ABI failure.
+    drainNativeEvents();
+    if (response.value(QStringLiteral("type")).isString()
+        || response.value(QStringLiteral("event")).isObject()) return;
+    if (response.isEmpty()) {
+        emitToast(QStringLiteral("Native 业务服务未返回有效响应。"), true,
+                  QStringLiteral("native_error"), command, requestId);
+        return;
+    }
+    if (!response.value(QStringLiteral("ok")).toBool()) {
+        const QString message = response.value(QStringLiteral("message")).toString(
+            response.value(QStringLiteral("error")).toString(QStringLiteral("Native 业务请求失败。")));
+        const QString code = response.value(QStringLiteral("code")).toString(
+            QStringLiteral("business_error"));
+        emitToast(message, true, code, command, requestId);
+        return;
+    }
+}
+
+void NativeLauncherBackend::requestLauncherUpdateCheck()
+{
+    if (!m_update || m_skipLauncherUpdateOnce) return;
+    m_updateCheckStarted = true;
+    m_update->execute({{QStringLiteral("action"), QStringLiteral("check")}}, m_settings);
+}
+
+void NativeLauncherBackend::requestLauncherUpdateInstall()
+{
+    if (!m_update || m_shutdownRequested) return;
+    if (!canApplyUpdateNow()) {
+        m_update->waitForIdle();
+        return;
+    }
+    m_update->execute({{QStringLiteral("action"), QStringLiteral("install")}}, m_settings);
+}
+
+bool NativeLauncherBackend::canApplyUpdateNow() const
+{
+    return !m_shutdownRequested && !m_launchPending && !m_releasing && m_sessionId.isEmpty() && !m_running
+        && m_launchState == QStringLiteral("Stopped")
+        && m_businessInFlight == 0 && m_coreQueue.isEmpty();
 }
 
 void NativeLauncherBackend::rejectUnsupported(const QString& command, const QVariantMap& payload)
@@ -1139,7 +1640,8 @@ void NativeLauncherBackend::rejectEnvironment(const QString& message, const QStr
 }
 
 void NativeLauncherBackend::emitToast(const QString& message, bool error,
-                                      const QString& code, const QString& command)
+                                      const QString& code, const QString& command,
+                                      const QString& requestId)
 {
     QVariantMap event{
         {QStringLiteral("type"), QStringLiteral("toast")},
@@ -1148,25 +1650,32 @@ void NativeLauncherBackend::emitToast(const QString& message, bool error,
     };
     if (!code.isEmpty()) event.insert(QStringLiteral("code"), code);
     if (!command.isEmpty()) event.insert(QStringLiteral("command"), command);
+    if (!requestId.isEmpty()) event.insert(QStringLiteral("requestId"), requestId);
     emit eventReceived(event);
 }
 
 void NativeLauncherBackend::submitFiles(const QString& command, const QVariantMap& payload,
                                         const QStringList& localPaths)
 {
-    Q_UNUSED(localPaths)
-    QVariantMap event{
-        {QStringLiteral("type"), QStringLiteral("toast")},
-        {QStringLiteral("severity"), QStringLiteral("error")},
-        {QStringLiteral("code"), QStringLiteral("file_channel_unsupported")},
-        {QStringLiteral("command"), command},
-        {QStringLiteral("message"), QStringLiteral("Native 后端尚未接入本地文件通道。")},
-    };
     const QString requestId = payload.value(QStringLiteral("requestId")).toString();
-    if (!requestId.isEmpty()) event.insert(QStringLiteral("requestId"), requestId);
-    const QString environmentId = payload.value(QStringLiteral("environmentId")).toString();
-    if (!environmentId.isEmpty()) event.insert(QStringLiteral("environmentId"), environmentId);
-    emit eventReceived(event);
+    const bool models = command == QStringLiteral("models.move");
+    if ((!models && command != QStringLiteral("tela.importAsset")) || localPaths.isEmpty()) {
+        emitToast(QStringLiteral("请从本地选择模型文件或 Tela 素材。"), true,
+                  QStringLiteral("invalid_payload"), command, requestId);
+        return;
+    }
+    const QString currentId = m_profile.value(QStringLiteral("Id")).toString();
+    const QString environmentId = payload.value(QStringLiteral("environmentId"), currentId).toString();
+    if ((models && currentId.isEmpty()) || environmentId != currentId) {
+        emitToast(QStringLiteral("环境已切换，请刷新后重新选择文件。"), true,
+                  QStringLiteral("identity_mismatch"), command, requestId);
+        return;
+    }
+    QVariantMap fields = payload;
+    fields.remove(QStringLiteral("paths"));
+    fields.insert(QStringLiteral("files"), localPaths);
+    fields.insert(QStringLiteral("environmentId"), currentId);
+    handleBusinessCommand(command, fields);
 }
 
 QJsonArray NativeLauncherBackend::fetchLogs(const std::shared_ptr<NativeLibrary>& library,
@@ -1206,12 +1715,27 @@ void NativeLauncherBackend::appendLogLines(const QJsonArray& entries)
 {
     QStringList received;
     received.reserve(entries.size());
+    static const QRegularExpression ansi(
+        QStringLiteral(R"(\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1B\\)|[@-_]))"));
     for (const QJsonValue& value : entries) {
         const QJsonObject entry = value.toObject();
         const QString stream = entry.value(QStringLiteral("stream")).toString();
-        const QString line = (stream == QStringLiteral("stderr")
-                                  ? QStringLiteral("ERROR ") : QStringLiteral("INFO "))
-            + entry.value(QStringLiteral("text")).toString();
+        QString text = entry.value(QStringLiteral("text")).toString();
+        text.remove(ansi);
+        text.remove(QRegularExpression(QStringLiteral(R"([\x00-\x08\x0B\x0C\x0E-\x1F\x7F])")));
+        QString prefix;
+        const QString upper = text.toUpper();
+        if (upper.contains(QStringLiteral("[ERROR]")) || upper.contains(QStringLiteral("[FATAL]"))) {
+            prefix = QStringLiteral("ERROR ");
+        } else if (upper.contains(QStringLiteral("[WARNING]")) || upper.contains(QStringLiteral("[WARN]"))) {
+            prefix = QStringLiteral("WARNING ");
+        } else if (upper.contains(QStringLiteral("[INFO]"))) {
+            prefix = QStringLiteral("INFO ");
+        } else {
+            prefix = stream == QStringLiteral("stderr")
+                ? QStringLiteral("STDERR ") : QStringLiteral("INFO ");
+        }
+        const QString line = prefix + text;
         m_logs.append(line);
         received.append(line);
         if (m_logs.size() > 10000)
@@ -1287,26 +1811,27 @@ void NativeLauncherBackend::startLaunch()
         return;
     }
     if (m_launchPending || m_releasing || !m_sessionId.isEmpty()) return;
-    const QString executable = m_profile.value(QStringLiteral("PythonPath")).toString();
-    const QString workingDirectory = m_profile.value(QStringLiteral("ComfyPath")).toString();
-    if (!QFileInfo(executable).isFile() || !QFileInfo(QDir(workingDirectory).filePath(QStringLiteral("main.py"))).isFile()) {
-        fail(QStringLiteral("活动环境中的 Python 或 ComfyUI main.py 路径无效。"));
+    if (!m_coreQueue.isEmpty()) {
+        emitToast("请等待环境任务完成。", true, "busy", "launcher.start");
         return;
     }
-    const QJsonObject launch = m_profile.value(QStringLiteral("Launch")).toObject();
-    const QString host = launch.value(QStringLiteral("Host")).toString(QStringLiteral("127.0.0.1"));
-    const int port = launch.value(QStringLiteral("Port")).toInt(8188);
-    QJsonArray arguments;
-    for (const QString& value : launchArguments(launch, host, port)) arguments.append(value);
+    const QString profileId = m_profile.value(QStringLiteral("Id")).toString();
+    m_launchRequestId = QUuid::createUuid().toString(QUuid::Id128);
+    m_launchOperationId = QStringLiteral("launch-") + m_launchRequestId;
+    const QJsonObject network = m_settings.value(QStringLiteral("Network")).toObject();
+    QJsonObject body{
+        {QStringLiteral("profileId"), profileId},
+        {QStringLiteral("settingsPath"), m_settingsPath},
+        {QStringLiteral("launcherRoot"), m_paths.installationRoot},
+        {QStringLiteral("network"), network},
+    };
     const QJsonObject request{
         {QStringLiteral("op"), QStringLiteral("launch.start")},
-        {QStringLiteral("executable"), executable},
-        {QStringLiteral("workingDirectory"), workingDirectory},
-        {QStringLiteral("arguments"), arguments},
-        {QStringLiteral("environment"), QJsonObject{}},
-        {QStringLiteral("host"), host},
-        {QStringLiteral("port"), port},
-        {QStringLiteral("readyTimeoutMs"), 180000},
+        {QStringLiteral("requestId"), m_launchRequestId},
+        {QStringLiteral("operationId"), m_launchOperationId},
+        {QStringLiteral("profileId"), profileId},
+        {QStringLiteral("settingsPath"), m_settingsPath},
+        {QStringLiteral("payload"), body},
     };
     m_launchPending = true;
     m_stopRequested = false;
@@ -1326,11 +1851,27 @@ void NativeLauncherBackend::startLaunch()
                 if (!self) return;
                 self->m_launchPending = false;
                 self->emitProgressDone();
-                self->fail(response.value(QStringLiteral("message")).toString(QStringLiteral("Native 启动失败。")));
-                if (self->m_shutdownRequested && !self->m_shutdownEmitted) {
-                    self->m_shutdownEmitted = true;
-                    emit self->shutdownComplete();
+                const QString code = response.value(QStringLiteral("code")).toString();
+                if (code == QStringLiteral("cancelled") || self->m_stopRequested) {
+                    self->m_launchRequestId.clear();
+                    self->m_launchOperationId.clear();
+                    self->m_launchState = QStringLiteral("Stopped");
+                    self->m_running = false;
+                    self->m_status = QStringLiteral("已取消 ComfyUI 启动。");
+                    emit self->eventReceived({
+                        {QStringLiteral("type"), QStringLiteral("status")},
+                        {QStringLiteral("message"), self->m_status},
+                        {QStringLiteral("launchState"), QStringLiteral("Stopped")},
+                        {QStringLiteral("running"), false},
+                        {QStringLiteral("taskBusy"), false},
+                        {QStringLiteral("comfyAddress"), QVariant{}},
+                    });
+                    self->maybeCompleteShutdown();
+                } else {
+                    self->fail(response.value(QStringLiteral("message")).toString(
+                        QStringLiteral("Native 启动失败。")));
                 }
+                self->maybeCompleteShutdown();
             }, Qt::QueuedConnection);
             return;
         }
@@ -1350,9 +1891,12 @@ void NativeLauncherBackend::startLaunch()
         QMetaObject::invokeMethod(self, [self, response] {
             if (!self) return;
             self->m_launchPending = false;
+            self->m_launchRequestId.clear();
+            self->m_launchOperationId.clear();
             const QString sessionId = response.value(QStringLiteral("sessionId")).toString();
             if (sessionId.isEmpty()) {
                 self->fail(QStringLiteral("Native 启动响应缺少会话标识。"));
+                self->maybeCompleteShutdown();
                 return;
             }
             self->m_sessionId = sessionId;
@@ -1512,8 +2056,7 @@ void NativeLauncherBackend::finishRelease(const QString& sessionId,
         applySessionStatus(stopResponse);
     }
     if (m_shutdownRequested && !m_shutdownEmitted) {
-        m_shutdownEmitted = true;
-        emit shutdownComplete();
+        maybeCompleteShutdown();
     }
 }
 
@@ -1528,14 +2071,23 @@ void NativeLauncherBackend::requestShutdown()
 {
     m_shutdownRequested = true;
     m_stopRequested = true;
-    if (!m_launchPending && m_sessionId.isEmpty()) {
-        if (!m_shutdownEmitted) {
-            m_shutdownEmitted = true;
-            emit shutdownComplete();
+    m_closing->store(true);
+    for (const auto& token : std::as_const(m_coreRequests)) token->store(true);
+    if (m_update) m_update->cancel();
+    if (m_library && m_library->invokeFunction != nullptr) {
+        (void)m_library->call({{QStringLiteral("op"), QStringLiteral("task.cancelAll")}});
+    }
+    if (m_launchPending) {
+        if (!m_launchRequestId.isEmpty()) {
+            cancelNativeTask(m_launchRequestId, m_launchOperationId);
         }
         return;
     }
-    if (!m_launchPending) stopAndRelease();
+    if (!m_sessionId.isEmpty()) {
+        stopAndRelease();
+        return;
+    }
+    maybeCompleteShutdown();
 }
 
 void NativeLauncherBackend::fail(const QString& message)

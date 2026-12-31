@@ -577,11 +577,28 @@ void setPluginEnabled(const GitProfile& profile, const QString& name, bool enabl
         throw RepositoryError(QStringLiteral("required_plugin"),
             QStringLiteral("创界插件是启动器的必需组件，不能停用。"));
     }
-    const QString source = childPath(profile.comfyPath, name);
+    QString diskName = name;
+    QString source = childPath(profile.comfyPath, diskName);
+    if (!pathExistsNoFollow(source) && enabled
+        && !diskName.endsWith(kDisabledSuffix, Qt::CaseInsensitive)) {
+        const QString disabledName = diskName + kDisabledSuffix;
+        const QString disabledPath = childPath(profile.comfyPath, disabledName);
+        if (pathExistsNoFollow(disabledPath)) {
+            diskName = disabledName;
+            source = disabledPath;
+        }
+    } else if (!pathExistsNoFollow(source) && !enabled
+               && !diskName.endsWith(kDisabledSuffix, Qt::CaseInsensitive)) {
+        const QString disabledPath =
+            childPath(profile.comfyPath, diskName + kDisabledSuffix);
+        if (pathExistsNoFollow(disabledPath)) {
+            return;
+        }
+    }
     if (!pathExistsNoFollow(source)) {
         throw RepositoryError(QStringLiteral("not_found"), QStringLiteral("插件目录不存在"));
     }
-    const bool disabled = name.endsWith(kDisabledSuffix, Qt::CaseInsensitive);
+    const bool disabled = diskName.endsWith(kDisabledSuffix, Qt::CaseInsensitive);
     if (enabled == !disabled) {
         return;
     }

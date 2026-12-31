@@ -1,8 +1,11 @@
 #include "LauncherAdapter.hpp"
 #include "LauncherLocalStore.hpp"
 #include "LauncherMediaBridge.hpp"
-#include "MockLauncherBackend.hpp"
 #include "NativeLauncherBackend.hpp"
+#include "cj/native/launcher_paths.hpp"
+#if defined(CHUANGJIE_LAUNCHER_QT_ENABLE_SMOKE)
+#include "MockLauncherBackend.hpp"
+#endif
 #if defined(CHUANGJIE_LAUNCHER_QT_ENABLE_SMOKE)
 #include "tests/LauncherSmoke.hpp"
 #endif
@@ -83,12 +86,23 @@ int main(int argc, char* argv[])
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QGuiApplication app(argc, argv);
     const QStringList arguments = app.arguments();
-    const bool smokeMode = arguments.contains(QStringLiteral("--smoke"));
+    bool smokeMode = false;
+    bool mockMode = false;
+#if defined(CHUANGJIE_LAUNCHER_QT_ENABLE_SMOKE)
+    smokeMode = arguments.contains(QStringLiteral("--smoke"));
     const bool demoFailure = arguments.contains(QStringLiteral("--demo-failure"));
+    mockMode = arguments.contains(QStringLiteral("--mock")) || smokeMode || demoFailure;
+#else
+    if (arguments.contains(QStringLiteral("--smoke")) || arguments.contains(QStringLiteral("--mock"))
+        || arguments.contains(QStringLiteral("--demo-failure"))) {
+        qCritical() << "This production build does not include mock or smoke test modes.";
+        return 2;
+    }
+#endif
     const bool renderCheck = arguments.contains(QStringLiteral("--render-check"))
         || arguments.indexOf(QStringLiteral("--render-check=")) >= 0;
-    const bool mockMode = arguments.contains(QStringLiteral("--mock")) || smokeMode || demoFailure;
-    QString dataRoot;
+    const bool skipLauncherUpdateOnce = arguments.contains(QStringLiteral("--skip-launcher-update-once"));
+    QString dataRootOverride;
     for (qsizetype index = 1; index < arguments.size(); ++index) {
         const QString argument = arguments.at(index);
         if (argument == QStringLiteral("--data-root")) {
@@ -98,43 +112,45 @@ int main(int argc, char* argv[])
                 qCritical() << "--data-root requires a non-empty directory argument";
                 return 2;
             }
-            dataRoot = arguments.at(index + 1);
+            dataRootOverride = arguments.at(index + 1);
             ++index;
         } else if (argument.startsWith(QStringLiteral("--data-root="))) {
-            dataRoot = argument.mid(QStringLiteral("--data-root=").size());
-            if (dataRoot.trimmed().isEmpty()) {
+            dataRootOverride = argument.mid(QStringLiteral("--data-root=").size());
+            if (dataRootOverride.trimmed().isEmpty()) {
                 qCritical() << "--data-root requires a non-empty directory argument";
                 return 2;
             }
         }
     }
     std::unique_ptr<QTemporaryDir> temporaryDataRoot;
-    if (dataRoot.isEmpty()) {
-        if (smokeMode || renderCheck) {
-            temporaryDataRoot = std::make_unique<QTemporaryDir>(
-                QDir::tempPath() + QStringLiteral("/ChuangJieLauncher-XXXXXX"));
-            if (!temporaryDataRoot->isValid()) {
-                qCritical() << "Could not create an isolated smoke data directory";
-                return 2;
-            }
-            dataRoot = temporaryDataRoot->path();
-        } else {
-            dataRoot = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("data"));
+    if (dataRootOverride.isEmpty() && (smokeMode || renderCheck)) {
+        temporaryDataRoot = std::make_unique<QTemporaryDir>(
+            QDir::tempPath() + QStringLiteral("/ChuangJieLauncher-XXXXXX"));
+        if (!temporaryDataRoot->isValid()) {
+            qCritical() << "Could not create an isolated smoke data directory";
+            return 2;
         }
+        dataRootOverride = temporaryDataRoot->path();
     }
-    dataRoot = QDir::cleanPath(QFileInfo(dataRoot).absoluteFilePath());
+    const cj::native::RoutePaths paths =
+        cj::native::resolveLauncherPaths(QCoreApplication::applicationDirPath(), dataRootOverride);
+    const QString& dataRoot = paths.dataRoot;
 
     std::unique_ptr<LauncherBackend> backend;
     NativeLauncherBackend* nativeBackend = nullptr;
+#if defined(CHUANGJIE_LAUNCHER_QT_ENABLE_SMOKE)
     if (mockMode) {
         backend = std::make_unique<MockLauncherBackend>(smokeMode || demoFailure);
     } else {
-        auto productionBackend = std::make_unique<NativeLauncherBackend>(dataRoot);
+#endif
+        auto productionBackend = std::make_unique<NativeLauncherBackend>(paths, skipLauncherUpdateOnce);
         nativeBackend = productionBackend.get();
         backend = std::move(productionBackend);
+#if defined(CHUANGJIE_LAUNCHER_QT_ENABLE_SMOKE)
     }
+#endif
     LauncherLocalStore localStore(dataRoot);
-    LauncherMediaBridge mediaBridge(dataRoot);
+    LauncherMediaBridge mediaBridge(paths.installationRoot, paths.imageLibraryRoot);
     LauncherAdapter adapter(*backend, &localStore, &mediaBridge);
     CanvasHost canvasHost(QUrl(QStringLiteral("http://127.0.0.1:8188/")),
                           QDir(dataRoot).filePath(QStringLiteral("webview2")), false);

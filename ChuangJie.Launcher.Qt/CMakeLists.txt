@@ -1,6 +1,6 @@
 ﻿cmake_minimum_required(VERSION 3.21)
 
-project(ChuangJie.Launcher.Qt VERSION 0.9.2 LANGUAGES CXX)
+project(ChuangJie.Launcher.Qt VERSION 0.9.3 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "ChuangJie.Launcher.Qt production host requires Windows x64 and MSVC.")
@@ -60,6 +60,8 @@ set_source_files_properties(
 
 qt_add_executable(ChuangJie.Launcher.Qt
     main.cpp
+    LauncherUpdate.hpp
+    LauncherUpdate.cpp
     NativeLauncherBackend.hpp
     NativeLauncherBackend.cpp
     ../prototypes/launcher-canvas/CanvasHost.cpp
@@ -81,8 +83,6 @@ qt_add_qml_module(ChuangJie.Launcher.Qt
         LauncherLocalStore.cpp
         LauncherMediaBridge.hpp
         LauncherMediaBridge.cpp
-        MockLauncherBackend.hpp
-        MockLauncherBackend.cpp
     QML_FILES
         qml/Main.qml
         qml/Theme.qml
@@ -127,6 +127,7 @@ add_dependencies(ChuangJie.Launcher.Qt ChuangJie.Launcher.Native)
 
 target_include_directories(ChuangJie.Launcher.Qt
     PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../ChuangJie.Launcher.Native/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/../prototypes/launcher-canvas"
         "${WEBVIEW2_SDK_ROOT}/build/native/include"
 )
@@ -138,6 +139,7 @@ target_include_directories(ChuangJie.Launcher.Qt
 
 target_link_libraries(ChuangJie.Launcher.Qt
     PRIVATE
+        cj_core_platform
         Qt6::Core
         Qt6::Gui
         Qt6::Qml
@@ -165,7 +167,24 @@ set_target_properties(ChuangJie.Launcher.Qt PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
+string(REPLACE "." "," CJ_LAUNCHER_VERSION_RC "${PROJECT_VERSION},0")
+file(TO_CMAKE_PATH
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ChuangJie.Launcher.App/ui/launcher.ico"
+    CJ_LAUNCHER_ICON_PATH)
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/launcher.rc.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/launcher.rc"
+    @ONLY
+)
+target_sources(ChuangJie.Launcher.Qt PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/launcher.rc"
+)
+
 if(BUILD_TESTING)
+    target_sources(ChuangJie.Launcher.Qt PRIVATE
+        MockLauncherBackend.hpp
+        MockLauncherBackend.cpp
+    )
     find_package(Qt6 6.12.1 REQUIRED COMPONENTS Test)
     target_sources(ChuangJie.Launcher.Qt PRIVATE
         tests/LauncherSmoke.cpp

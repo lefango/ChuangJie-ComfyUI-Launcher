@@ -21,6 +21,7 @@ Item {
     property bool loading: false
     property string error: ""
     property var images: []
+    property int total: 0
     property string rootPath: "materials/output_images"
     property var selected: null
     property string localPreviewUrl: ""
@@ -38,17 +39,34 @@ Item {
     function nextRequestId(prefix) {
         return prefix + "-" + Date.now() + "-" + Math.floor(Math.random() * 1000000000)
     }
+    function finishOutputRequest() {
+        outputRequestTimeout.stop()
+        requestId = ""
+        loading = false
+    }
+    function handleOutputRequestTimeout() {
+        if (!loading || requestId.length === 0) return
+        finishOutputRequest()
+        error = "输出媒体读取超时，请重试。"
+    }
+    function isListValue(value) {
+        if (Array.isArray(value)) return true
+        if (!value || typeof value !== "object") return false
+        const length = value.length
+        return typeof length === "number" && Number.isFinite(length)
+                && length >= 0 && Math.floor(length) === length
+    }
     function requestOutputs() {
         if (loading) return
         loading = true
         error = ""
         requestId = nextRequestId("output")
+        outputRequestTimeout.restart()
         if (!adapter.sendCommand("output.request", {
                 "requestId": requestId,
                 "operation": "list"
             })) {
-            loading = false
-            requestId = ""
+            finishOutputRequest()
             error = "未能提交输出媒体读取请求。"
         }
     }
@@ -106,30 +124,47 @@ Item {
         initialized = true
         if (active) requestOutputs()
     }
+    Component.onDestruction: outputRequestTimeout.stop()
+
+    Timer {
+        id: outputRequestTimeout
+        interval: 5000
+        repeat: false
+        onTriggered: page.handleOutputRequestTimeout()
+    }
 
     Connections {
         target: page.adapter
+        function onClosingChanged() {
+            if (page.adapter.closing) outputRequestTimeout.stop()
+        }
         function onEventReceived(event) {
-            if (String(event.type || "") === "toast"
-                    && ["unsupported_command", "invalid_payload", "identity_mismatch",
-                        "environment_switching"].indexOf(String(event.code || "")) >= 0) {
-                if (page.loading && page.requestId.length > 0 && event.requestId === page.requestId) {
-                    page.loading = false
-                    page.requestId = ""
+            const type = String(event.type || "")
+            const eventRequestId = String(event.requestId || "")
+            if (type === "toast") {
+                if (page.requestId.length > 0 && eventRequestId === page.requestId) {
+                    page.finishOutputRequest()
                     page.error = String(event.message || "当前宿主未实现输出媒体读取。")
                 }
                 return
             }
-            if (String(event.type || "") !== "output.result") return
-            if (String(event.requestId || "") !== page.requestId) return
-            page.requestId = ""
-            page.loading = false
+            if (type !== "output.result") return
+            if (page.requestId.length === 0 || eventRequestId !== page.requestId) return
+            page.finishOutputRequest()
             if (event.ok !== true) {
                 page.error = String(event.error || "输出媒体读取失败，请重试。")
                 return
             }
-            page.images = Array.isArray(event.images) ? event.images : []
-            if (event.rootPath) page.rootPath = String(event.rootPath)
+            if (!page.isListValue(event.images)) {
+                page.error = "输出媒体列表格式无效，已保留现有列表，请重试。"
+                return
+            }
+            page.images = page.launcherState.asList(event.images)
+            const totalValue = Number(event.total)
+            page.total = Number.isFinite(totalValue) && totalValue >= 0
+                    ? Math.floor(totalValue) : page.images.length
+            if (typeof event.rootPath === "string" && event.rootPath.trim().length > 0)
+                page.rootPath = event.rootPath.trim()
             page.error = ""
         }
     }
@@ -207,19 +242,35 @@ Item {
             Rectangle {
                 Layout.fillWidth: true
                 visible: page.error.length > 0
-                Layout.preferredHeight: visible ? errorText.implicitHeight + 22 : 0
+                Layout.preferredHeight: visible ? errorContent.implicitHeight + 22 : 0
                 radius: 10
                 color: page.theme.dangerSoft
                 border.color: page.theme.danger
                 border.width: 1
-                Text {
-                    id: errorText
+
+                ColumnLayout {
+                    id: errorContent
                     anchors.fill: parent
                     anchors.margins: 11
-                    text: page.error
-                    color: page.theme.danger
-                    font.pixelSize: 11
-                    wrapMode: Text.WordWrap
+                    spacing: 8
+                    Text {
+                        id: errorText
+                        Layout.fillWidth: true
+                        text: page.error
+                        color: page.theme.danger
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                    }
+                    RowLayout {
+                        spacing: 8
+                        CjButton {
+                            theme: page.theme
+                            compact: true
+                            text: "重试"
+                            enabled: !page.loading
+                            onClicked: page.requestOutputs()
+                        }
+                    }
                 }
             }
 
@@ -283,14 +334,12 @@ Item {
                                     id: thumb
                                     anchors.fill: parent
                                     anchors.margins: 1
-                                    visible: !page.isVideoItem(mediaCard.modelData)
-                                    source: visible ? page.itemPreviewUrl(mediaCard.modelData) : ""
+                                    source: page.isVideoItem(mediaCard.modelData) ? ""
+                                            : page.itemPreviewUrl(mediaCard.modelData)
+                                    visible: source.toString().length > 0 && status !== Image.Error
                                     fillMode: Image.PreserveAspectCrop
                                     asynchronous: true
                                     cache: false
-                                    onStatusChanged: {
-                                        if (status === Image.Error) thumb.visible = false
-                                    }
                                 }
                                 Text {
                                     anchors.centerIn: parent
@@ -455,12 +504,20 @@ Item {
                     visible: page.selected !== null && !page.selectedIsVideo
                              && (page.localPreviewUrl.length > 0
                                  || page.itemPreviewUrl(page.selected).length > 0)
-                    source: page.localPreviewUrl.length > 0 ? page.localPreviewUrl
-                                                            : page.itemPreviewUrl(page.selected)
+                    source: visible ? (page.localPreviewUrl.length > 0 ? page.localPreviewUrl
+                                                                      : page.itemPreviewUrl(page.selected))
+                                    : ""
                     fillMode: Image.PreserveAspectFit
                     asynchronous: true
                     onStatusChanged: {
-                        if (status === Image.Error) page.localPreviewError = "本地图片无法解码。"
+                        if (status === Image.Error) {
+                            page.localPreviewError = page.localPreviewUrl.length > 0
+                                    ? "本地图片无法解码。"
+                                    : "媒体桥解析/解码失败。"
+                        } else if ((status === Image.Loading || status === Image.Ready)
+                                   && !page.selectedIsVideo) {
+                            page.localPreviewError = ""
+                        }
                     }
                 }
 

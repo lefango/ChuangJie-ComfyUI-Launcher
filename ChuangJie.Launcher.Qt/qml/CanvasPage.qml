@@ -52,6 +52,7 @@ Item {
     property real jobProgress: 0
     property string previewUrl: ""
     property var output: null
+    property bool telaSnapshotInitialized: false
     property string updateMessage: "尚未检查 Tela 版本"
     property bool updateBusy: false
     property real updatePercent: -1
@@ -104,7 +105,7 @@ Item {
         })
     }
     readonly property var packageVersions: {
-        const all = Array.isArray(telaState.assets) ? telaState.assets : []
+        const all = launcherState.asList(telaState.assets)
         return all.filter(function(item) { return String(item.variant || "") === variant })
     }
     readonly property var selectedPackage: {
@@ -263,6 +264,7 @@ Item {
             "sampler": sampler,
             "audioMode": effectiveAudio
         }
+        jobId = ""
         if (!adapter.sendCommand("tela.render", payload))
             notify("未能提交 Tela 生成任务。")
     }
@@ -308,27 +310,39 @@ Item {
     }
 
     function applyTelaSnapshot() {
-        const snapshotTela = launcherState.tela && typeof launcherState.tela === "object" ? launcherState.tela : ({})
-        telaState = snapshotTela
-        installed = snapshotTela.installed === true
-        available = snapshotTela.available === true
-        ready = snapshotTela.ready === true
-        installedVersion = String(snapshotTela.version || "")
-        installedVariant = String(snapshotTela.variant || "")
-        telaMessage = String(snapshotTela.message || (installed ? "Tela 已就绪" : "Tela 尚未安装"))
-        telaBusy = snapshotTela.busy === true
-        jobId = snapshotTela.jobId ? String(snapshotTela.jobId) : ""
-        jobStatus = String(snapshotTela.jobStatus || "idle")
-        jobMessage = String(snapshotTela.jobMessage || "")
-        jobProgress = Number(snapshotTela.progress || 0)
-        previewUrl = snapshotTela.previewUrl ? String(snapshotTela.previewUrl) : ""
-        output = snapshotTela.output && typeof snapshotTela.output === "object" ? snapshotTela.output : null
-        updateMessage = String(snapshotTela.updateMessage || "尚未检查 Tela 版本")
-        updateBusy = snapshotTela.updateBusy === true
-        updatePercent = snapshotTela.updatePercent !== undefined && snapshotTela.updatePercent !== null
-                        ? Number(snapshotTela.updatePercent) : -1
-        if (Array.isArray(snapshotTela.models)) telaModels = snapshotTela.models
-        if (Array.isArray(snapshotTela.assets)) telaAssets = snapshotTela.assets
+        const snapshotTela = launcherState.tela && typeof launcherState.tela === "object"
+                             ? launcherState.tela : ({})
+        const hasTelaFields = Object.keys(snapshotTela).length > 0
+        if (telaSnapshotInitialized && !hasTelaFields) return
+        telaSnapshotInitialized = true
+        const models = launcherState.asList(snapshotTela.models)
+        const assets = launcherState.asList(snapshotTela.assets)
+        telaState = Object.assign({}, page.telaState, snapshotTela, {
+            "models": models.length > 0 ? models : launcherState.asList(page.telaState.models),
+            "assets": assets.length > 0 ? assets : launcherState.asList(page.telaState.assets)
+        })
+        if (snapshotTela.installed !== undefined) installed = snapshotTela.installed === true
+        if (snapshotTela.available !== undefined) available = snapshotTela.available === true
+        if (snapshotTela.ready !== undefined) ready = snapshotTela.ready === true
+        if (snapshotTela.version !== undefined) installedVersion = String(snapshotTela.version || "")
+        if (snapshotTela.variant !== undefined) installedVariant = String(snapshotTela.variant || "")
+        if (snapshotTela.message !== undefined)
+            telaMessage = String(snapshotTela.message || (installed ? "Tela 已就绪" : "Tela 尚未安装"))
+        if (snapshotTela.busy !== undefined) telaBusy = snapshotTela.busy === true
+        if (snapshotTela.jobId !== undefined) jobId = snapshotTela.jobId ? String(snapshotTela.jobId) : ""
+        if (snapshotTela.jobStatus !== undefined) jobStatus = String(snapshotTela.jobStatus || "idle")
+        if (snapshotTela.jobMessage !== undefined) jobMessage = String(snapshotTela.jobMessage || "")
+        if (snapshotTela.progress !== undefined) jobProgress = Number(snapshotTela.progress || 0)
+        if (snapshotTela.previewUrl !== undefined) previewUrl = snapshotTela.previewUrl ? String(snapshotTela.previewUrl) : ""
+        if (snapshotTela.output !== undefined)
+            output = snapshotTela.output && typeof snapshotTela.output === "object" ? snapshotTela.output : null
+        if (snapshotTela.updateMessage !== undefined)
+            updateMessage = String(snapshotTela.updateMessage || "尚未检查 Tela 版本")
+        if (snapshotTela.updateBusy !== undefined) updateBusy = snapshotTela.updateBusy === true
+        if (snapshotTela.updatePercent !== undefined)
+            updatePercent = snapshotTela.updatePercent !== null ? Number(snapshotTela.updatePercent) : -1
+        if (models.length > 0) telaModels = models
+        if (assets.length > 0) telaState = Object.assign({}, page.telaState, { "assets": assets })
     }
     function refreshTela() {
         adapter.sendCommand("tela.status")
@@ -371,24 +385,47 @@ Item {
                 page.installedVersion = String(event.version || "")
                 page.installedVariant = String(event.variant || "")
                 page.telaMessage = String(event.message || page.telaMessage)
-                if (Array.isArray(event.assets)) page.telaAssets = event.assets
+                if (event.busy !== undefined) page.telaBusy = event.busy === true
+                const assets = page.launcherState.asList(event.assets)
+                if (assets.length > 0 || event.ok === true) {
+                    page.telaState = Object.assign({}, page.telaState, {
+                        "installed": page.installed,
+                        "available": page.available,
+                        "ready": page.ready,
+                        "version": page.installedVersion,
+                        "variant": page.installedVariant,
+                        "message": page.telaMessage,
+                        "busy": page.telaBusy,
+                        "assets": assets
+                    })
+                }
                 return
             }
             if (type === "tela.models.result") {
-                if (Array.isArray(event.models)) page.telaModels = event.models
+                if (event.ok === false) {
+                    page.telaMessage = String(event.error || event.message || "Tela 模型查询失败。")
+                    return
+                }
+                const models = page.launcherState.asList(event.models)
+                if (models.length > 0 || event.ok === true) page.telaModels = models
                 if (event.message) page.telaMessage = String(event.message)
                 return
             }
             if (type === "tela.assets.result") {
                 if (typeof event.favoriteName === "string"
                         && page.pendingFavorite === event.favoriteName) page.pendingFavorite = ""
-                if (Array.isArray(event.assets)) {
-                    const next = event.assets
+                if (event.ok === false) {
+                    page.pendingFavorite = ""
+                    page.telaMessage = String(event.error || event.message || "Tela 素材查询失败。")
+                    return
+                }
+                const next = page.launcherState.asList(event.assets)
+                if (next.length > 0 || event.ok === true) {
                     page.telaAssets = next
                     const validIds = {}
                     for (let index = 0; index < next.length; ++index)
                         validIds[String(next[index].id || "")] = true
-                    const imported = Array.isArray(event.importedIds) ? event.importedIds : []
+                    const imported = page.launcherState.asList(event.importedIds)
                     const selection = page.selectedAssetIds.slice()
                     for (let index = 0; index < imported.length; ++index)
                         if (selection.indexOf(imported[index]) < 0) selection.push(imported[index])
@@ -432,16 +469,22 @@ Item {
                 page.updatePercent = typeof event.percent === "number" ? event.percent : -1
                 if (event.version !== undefined) page.installedVersion = String(event.version || "")
                 if (event.variant !== undefined) page.installedVariant = String(event.variant || "")
-                if (Array.isArray(event.assets)) page.telaState = Object.assign({}, page.telaState, { "assets": event.assets })
+                const assets = page.launcherState.asList(event.assets)
+                if (assets.length > 0 || event.ok === true)
+                    page.telaState = Object.assign({}, page.telaState, { "assets": assets })
+                if (event.ok === false) {
+                    page.updateBusy = false
+                    page.updateMessage = String(event.error || event.message || page.updateMessage)
+                }
                 return
             }
-            if (type === "toast"
-                    && ["unsupported_command", "invalid_payload", "identity_mismatch",
-                        "environment_switching"].indexOf(String(event.code || "")) >= 0) {
+            if (type === "toast" && String(event.command || "").indexOf("tela.") === 0
+                    && String(event.severity || "") === "error") {
                 page.updateBusy = false
                 page.telaBusy = false
                 page.pendingFavorite = ""
-                page.telaMessage = String(event.message || "当前宿主未实现此 Tela 操作。")
+                page.updateMessage = String(event.message || page.updateMessage)
+                page.telaMessage = String(event.message || "Tela 操作失败。")
                 page.notify(page.telaMessage)
             }
         }
@@ -1179,7 +1222,8 @@ Item {
                                     ColumnLayout {
                                         anchors.centerIn: parent
                                         width: Math.max(0, parent.width - 24)
-                                        visible: !page.resultOutput || page.resolvedOutputUrl.length === 0
+                                        visible: (!page.resultOutput || page.resolvedOutputUrl.length === 0)
+                                                 && !(page.telaBusy && page.previewUrl.length > 0)
                                         spacing: 6
                                         Text {
                                             Layout.alignment: Qt.AlignHCenter
@@ -1229,6 +1273,17 @@ Item {
                                             text: "用系统播放器打开成片"
                                             onClicked: Qt.openUrlExternally(page.resolvedOutputUrl)
                                         }
+                                    }
+
+                                    Image {
+                                        objectName: "canvasTelaLivePreview"
+                                        anchors.fill: parent
+                                        anchors.margins: 8
+                                        visible: page.telaBusy && page.previewUrl.length > 0 && !page.resultOutput
+                                        source: visible ? page.previewUrl : ""
+                                        fillMode: Image.PreserveAspectFit
+                                        asynchronous: true
+                                        cache: false
                                     }
 
                                     CjVideoPreview {
@@ -1295,7 +1350,7 @@ Item {
                                             destructive: true
                                             text: "取消任务"
                                             enabled: page.jobStatus !== "cancelling"
-                                            onClicked: page.adapter.sendCommand("tela.cancel")
+                                            onClicked: page.adapter.sendCommand("tela.cancel", {"jobId": page.jobId})
                                         }
                                         CjButton {
                                             visible: page.showJob && !page.telaBusy

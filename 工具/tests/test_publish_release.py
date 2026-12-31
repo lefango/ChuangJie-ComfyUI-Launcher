@@ -310,8 +310,9 @@ class PublishTests(ProductFixture):
 
     def test_source_archive_accepts_verified_webp_theme_art(self):
         source_release.audit_content('frontend/public/scenery/gold.webp', b'RIFF' + (12).to_bytes(4, 'little') + b'WEBPVP8 ' + b'gold')
+        self.assertFalse(source_release.public_source(Path('frontend/public/scenery/light.webp')))
         with self.assertRaisesRegex(ValueError, 'WebP'):
-            source_release.audit_content('frontend/public/scenery/light.webp', b'RIFF' + (12).to_bytes(4, 'little') + b'WEBPX')
+            source_release.audit_content('frontend/public/scenery/aurora.webp', b'RIFF' + (12).to_bytes(4, 'little') + b'WEBPX')
 
     def test_source_audit_rejects_credential_in_otherwise_allowed_code(self):
         fixture = b'const apiKey = ' + b'"synthetic-value";'
@@ -527,9 +528,11 @@ class PublishTests(ProductFixture):
 
     def test_transport_rejects_forged_non_installer_plan_before_upload(self):
         plan = release.prepare_installer(self.root)
+        forged = release.Installer(plan.version, self.notes, plan.size, plan.sha256, plan.notes)
         client = release.GitHubClient('test-token')
-        with self.assertRaises(ValueError):
-            client.upload(22, plan)
+        with mock.patch.object(release, 'ROOT', self.root), mock.patch.object(release, 'prepare_installer', return_value=plan):
+            with self.assertRaisesRegex(ValueError, '拒绝上传'):
+                client.upload(22, forged)
 
     def test_upload_streams_only_verified_installer_to_fixed_asset_url(self):
         plan = release.prepare_installer(self.root)
@@ -695,9 +698,11 @@ class EntryPointTests(unittest.TestCase):
     def test_default_preview_offline_and_legacy_entrypoints_share_policy(self):
         source = SCRIPT.parents[1]
         for script in [SCRIPT, source / '.runtime/tools/publish_launcher_release.py', source / '.runtime/tools/upload_exe_direct.py']:
+            if script != SCRIPT and not script.exists():
+                continue
             result = subprocess.run([sys.executable, '-B', str(script)], text=True, capture_output=True, timeout=15, encoding='utf-8')
             if result.returncode != 0:
-                self.assertIn('版本与当前源码版本不符', result.stderr)
+                self.assertRegex(result.stderr, '版本与当前源码版本不符|当前版本缺少有效的成品清单|成品提交与当前源码提交不符')
                 continue
             self.assertEqual(result.returncode, 0, result.stderr)
             data = json.loads(result.stdout)
@@ -710,6 +715,9 @@ class EntryPointTests(unittest.TestCase):
     def test_retired_upload_and_cleanup_tools_fail_closed(self):
         for name in ['upload_release_parts.py', 'finish_exe_only.py']:
             script = SCRIPT.parents[1] / '.runtime/tools' / name
+            if not script.exists():
+                self.assertFalse((SCRIPT.parent / name).exists())
+                continue
             result = subprocess.run([sys.executable, '-B', str(script)], text=True, capture_output=True, timeout=15, encoding='utf-8')
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('已停用', result.stderr)

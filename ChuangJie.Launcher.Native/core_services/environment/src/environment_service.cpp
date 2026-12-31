@@ -928,7 +928,7 @@ QJsonObject operationRestore(const QJsonObject& request, const CancelledCallback
         return detail::errorResponse(QStringLiteral("invalid_config"),
                                      QStringLiteral("unsupported environment snapshot version"));
     }
-    const QJsonValue profilesValue = detail::field(snapshot, QStringLiteral("Profiles"));
+    const QJsonValue profilesValue = detail::field(snapshot, QStringLiteral("profiles"));
     if (!profilesValue.isArray() || profilesValue.toArray().isEmpty()) {
         return detail::errorResponse(QStringLiteral("invalid_config"),
                                      QStringLiteral("snapshot must contain at least one profile"));
@@ -1170,6 +1170,7 @@ QJsonObject createPlan(const QJsonObject& request, QJsonObject* profile,
         {QStringLiteral("plan"), *profile},
         {QStringLiteral("repository"), repository},
         {QStringLiteral("seedPython"), seedPython},
+        {QStringLiteral("gitPath"), gitPath},
         {QStringLiteral("launcherRoot"), detail::cleanAbsolutePath(launcherRoot)},
         {QStringLiteral("instanceRoot"),
          instanceRoot.isEmpty() ? QString()

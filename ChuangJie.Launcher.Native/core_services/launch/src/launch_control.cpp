@@ -107,7 +107,7 @@ QJsonObject highLevelStart(
         {QStringLiteral("port"), port},
         {QStringLiteral("readyTimeoutMs"), plan.value(QStringLiteral("readyTimeoutMs"))},
     };
-    QJsonObject started = cj::launch::start(lowRequest);
+    QJsonObject started = cj::launch::start(lowRequest, cancelled);
     started.insert(QStringLiteral("plan"), plan);
     if (progress && started.value(QStringLiteral("ok")).toBool()) {
         QJsonObject update{
@@ -270,7 +270,7 @@ QJsonObject dispatch(
         if (detail::isHighLevelRequest(request)) {
             return highLevelStart(request, progress, cancelled);
         }
-        return cj::launch::start(request);
+        return cj::launch::start(request, cancelled);
     }
     if (operation == QStringLiteral("launch.status")) return cj::launch::status(request);
     if (operation == QStringLiteral("launch.logs")) return cj::launch::logs(request);

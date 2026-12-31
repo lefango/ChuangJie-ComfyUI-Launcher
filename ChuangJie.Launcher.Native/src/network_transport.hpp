@@ -93,6 +93,8 @@ public:
     static bool parseProxy(const QString& address, QNetworkProxy* proxy, QString* safeError = nullptr);
     static bool isValidCustomMirror(const QUrl& url);
     static QVector<Source> catalog(const QString& channel);
+    static QVector<Source> sources(const QString& channel, const QString& choice);
+    static QJsonObject configuredChoices(const QJsonObject& network);
     static QVector<Source> rank(const QString& channel, const QString& choice,
         const QString& configuredUrl, const QVector<ProbeResult>& results);
     // This seam changes only the URL fetched by a probe, never a ranked source.

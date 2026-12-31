@@ -33,7 +33,7 @@ BUNDLE_FILES = {
 IMAGE_ASSETS = {'ChuangJie.Launcher.App/ui/launcher.ico': b'\x00\x00\x01\x00',
                 'ChuangJie.Launcher.App/ui/launcher.png': b'\x89PNG\r\n\x1a\n',
                 'frontend/public/launcher.png': b'\x89PNG\r\n\x1a\n',
-                **{f'frontend/public/scenery/{name}.webp': b'RIFF' for name in ('gold','aurora','nebula','light')}}
+                **{f'frontend/public/scenery/{name}.webp': b'RIFF' for name in ('gold','aurora','nebula')}}
 EXCLUDED_DIRS = {'.git', '.planning', '.runtime', '.vs', 'bin', 'obj', 'dist', 'node_modules',
                  'data', 'logs', 'extensions', 'testresults', '__pycache__'}
 SECRET_MARKERS = re.compile(

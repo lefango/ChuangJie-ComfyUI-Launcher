@@ -37,9 +37,9 @@ Item {
     property bool saving: false
     property string pendingRequestId: ""
     property string pendingOperation: ""
-    property string pendingConfigId: ""
+    property string modelRequestId: ""
+    property string testRequestId: ""
     property int saveRequestVersion: 0
-    property int retryCount: 0
 
     readonly property var selectedConfig: {
         for (let index = 0; index < configs.length; ++index)
@@ -78,8 +78,8 @@ Item {
             "enabled": raw.enabled !== false
         }
     }
-    function applyConfigsMessage(event, requestIdValue) {
-        if (String(event.requestId || "") !== requestIdValue) return
+    function applyConfigsMessage(event) {
+        if (!pendingRequestId || String(event.requestId || "") !== pendingRequestId) return
         pendingRequestId = ""
         if (event.ok !== true) {
             const message = String(event.error || "AI 配置操作失败。")
@@ -95,11 +95,9 @@ Item {
             return
         }
         const next = []
-        if (Array.isArray(event.configs)) {
-            for (let index = 0; index < event.configs.length; ++index) {
-                const item = normalizeConfig(event.configs[index])
-                if (item) next.push(item)
-            }
+        for (const entry of launcherState.asList(event.configs)) {
+            const item = normalizeConfig(entry)
+            if (item) next.push(item)
         }
         let nextDefault = event.defaultId ? String(event.defaultId) : ""
         let defaultExists = false
@@ -164,7 +162,7 @@ Item {
             "enabled": config.enabled !== false
         }
         const key = String(config.apiKey || "").trim()
-        if (key.length > 0) payload.apiKey = key
+        if (key.length > 0 || config.clearApiKey === true) payload.apiKey = key
         return payload
     }
     function changeConfig(mutator) {
@@ -186,8 +184,11 @@ Item {
                 if (next.configs[index].id === id)
                     next.configs[index] = Object.assign({}, next.configs[index], patch)
         })
+        testRequestId = ""
+        testing = false
         if (Object.prototype.hasOwnProperty.call(patch, "apiBase")
                 || Object.prototype.hasOwnProperty.call(patch, "apiKey")) {
+            modelRequestId = ""
             fetchingModels = false
             fetchedModels = []
             modelStatus = ""
@@ -212,11 +213,7 @@ Item {
             payload.configs.push(next)
             if (!payload.defaultId) payload.defaultId = next.id
         })
-        selectedId = next.id
-        revealKey = false
-        fetchedModels = []
-        modelStatus = ""
-        testStatus = ""
+        selectConfig(next.id)
     }
     function removeConfig(id) {
         if (!loaded) return
@@ -232,11 +229,7 @@ Item {
                 payload.defaultId = replacement
             }
         })
-        if (selectedId === id)
-            selectedId = configs.length > 0 ? configs[0].id : ""
-        fetchedModels = []
-        modelStatus = ""
-        testStatus = ""
+        if (selectedId === id) selectConfig(configs.length > 0 ? configs[0].id : "")
     }
     function toggleDefault(id, enabled) {
         changeConfig(function(payload) {
@@ -279,8 +272,7 @@ Item {
         testing = true
         testStatus = ""
         const requestIdValue = newId("ai-test")
-        pendingRequestId = requestIdValue
-        pendingOperation = "test"
+        testRequestId = requestIdValue
         if (!adapter.sendCommand("ai.config.test", {
                 "config": serializedConfig(selectedConfig),
                 "requestId": requestIdValue
@@ -288,8 +280,7 @@ Item {
             testing = false
             testStatus = "未能提交配置测试请求。"
             testOk = false
-            pendingRequestId = ""
-            pendingOperation = ""
+            testRequestId = ""
         }
     }
     function fetchModels() {
@@ -303,8 +294,7 @@ Item {
         fetchedModels = []
         modelStatus = ""
         const requestIdValue = newId("ai-models")
-        pendingRequestId = requestIdValue
-        pendingOperation = "models"
+        modelRequestId = requestIdValue
         if (!adapter.sendCommand("ai.models.list", {
                 "config": serializedConfig(selectedConfig),
                 "requestId": requestIdValue
@@ -312,12 +302,14 @@ Item {
             fetchingModels = false
             modelStatus = "未能提交模型列表请求。"
             modelStatusOk = false
-            pendingRequestId = ""
-            pendingOperation = ""
+            modelRequestId = ""
         }
     }
     function selectConfig(id) {
         selectedId = id
+        testRequestId = ""
+        modelRequestId = ""
+        testing = false
         revealKey = false
         testStatus = ""
         fetchedModels = []
@@ -325,7 +317,13 @@ Item {
         fetchingModels = false
     }
 
-    onActiveChanged: if (initialized && active && !loaded) loadConfigs()
+    onActiveChanged: {
+        if (initialized && active && !loaded) loadConfigs()
+        if (!active && saveTimer.running) {
+            saveTimer.stop()
+            saveNow(false)
+        }
+    }
     Component.onCompleted: {
         initialized = true
         if (active && !loaded) loadConfigs()
@@ -344,47 +342,39 @@ Item {
         function onEventReceived(event) {
             const type = String(event.type || "")
             const requestIdValue = String(event.requestId || "")
-            if (type === "toast" && requestIdValue.length > 0 && requestIdValue === page.pendingRequestId
-                    && ["unsupported_command", "invalid_payload", "identity_mismatch",
-                        "environment_switching"].indexOf(String(event.code || "")) >= 0) {
-                if (page.pendingOperation === "get") {
-                    page.loading = false
-                    page.loadError = String(event.message || "当前宿主未实现 AI 配置读取。")
-                } else if (page.pendingOperation === "save") {
-                    page.saving = false
-                    page.saveState = "error"
-                    page.saveError = String(event.message || "当前宿主未实现 AI 配置保存。")
-                } else if (page.pendingOperation === "test") {
+            if (!requestIdValue) return
+            if (type === "toast" && event.severity === "error") {
+                if (requestIdValue === page.pendingRequestId) {
+                    page.applyConfigsMessage({ "requestId": requestIdValue, "ok": false, "error": event.message })
+                } else if (requestIdValue === page.testRequestId) {
+                    page.testRequestId = ""
                     page.testing = false
                     page.testOk = false
-                    page.testStatus = String(event.message || "当前宿主未实现 AI 配置测试。")
-                } else if (page.pendingOperation === "models") {
+                    page.testStatus = String(event.message || "AI 配置测试失败。")
+                } else if (requestIdValue === page.modelRequestId) {
+                    page.modelRequestId = ""
                     page.fetchingModels = false
                     page.modelStatusOk = false
-                    page.modelStatus = String(event.message || "当前宿主未实现模型列表读取。")
+                    page.modelStatus = String(event.message || "模型列表读取失败。")
                 }
-                page.pendingRequestId = ""
-                page.pendingOperation = ""
                 return
             }
             if (type === "aiConfigs") {
-                page.applyConfigsMessage(event, requestIdValue)
+                page.applyConfigsMessage(event)
                 return
             }
-            if (type === "aiTestResult" && requestIdValue === page.pendingRequestId) {
-                page.pendingRequestId = ""
-                page.pendingOperation = ""
+            if (type === "aiTestResult" && requestIdValue === page.testRequestId) {
+                page.testRequestId = ""
                 page.testing = false
                 page.testOk = event.ok === true
                 const elapsed = Number(event.elapsedMs || 0)
                 page.testStatus = event.ok === true
                         ? "测试成功（耗时 " + (elapsed / 1000).toFixed(2) + " 秒）"
-                        : "测试失败：" + String(event.message || "未知错误")
+                        : "测试失败：" + String(event.message || event.error || "未知错误")
                 return
             }
-            if (type === "aiModels" && requestIdValue === page.pendingRequestId) {
-                page.pendingRequestId = ""
-                page.pendingOperation = ""
+            if (type === "aiModels" && requestIdValue === page.modelRequestId) {
+                page.modelRequestId = ""
                 page.fetchingModels = false
                 if (event.ok !== true) {
                     page.modelStatusOk = false
@@ -392,11 +382,9 @@ Item {
                     return
                 }
                 const models = []
-                if (Array.isArray(event.models)) {
-                    for (let index = 0; index < event.models.length; ++index) {
-                        const modelName = String(event.models[index] || "").trim()
-                        if (modelName.length > 0 && models.indexOf(modelName) < 0) models.push(modelName)
-                    }
+                for (const entry of page.launcherState.asList(event.models)) {
+                    const modelName = String(entry || "").trim()
+                    if (modelName.length > 0 && models.indexOf(modelName) < 0) models.push(modelName)
                 }
                 page.fetchedModels = models
                 page.modelStatusOk = models.length > 0
@@ -683,29 +671,17 @@ Item {
                                 CjComboBox {
                                     Layout.fillWidth: true
                                     theme: page.theme
+                                    Accessible.name: "模型名称"
+                                    readonly property string savedModel: page.selectedConfig ? String(page.selectedConfig.model || "") : ""
+                                    readonly property bool showSaved: savedModel.length > 0 && page.fetchedModels.indexOf(savedModel) < 0
                                     enabled: !!page.selectedConfig && !page.fetchingModels
-                                             && (page.fetchedModels.length > 0
-                                                 || (page.selectedConfig && page.selectedConfig.model))
-                                    model: {
-                                        const values = []
-                                        if (page.selectedConfig && page.selectedConfig.model
-                                                && page.fetchedModels.indexOf(page.selectedConfig.model) < 0)
-                                            values.push(String(page.selectedConfig.model) + "（当前保存）")
-                                        return values.concat(page.fetchedModels)
-                                    }
-                                    currentIndex: {
-                                        if (!page.selectedConfig) return -1
-                                        const current = String(page.selectedConfig.model || "")
-                                        if (page.fetchedModels.indexOf(current) >= 0)
-                                            return page.fetchedModels.indexOf(current)
-                                        return current.length > 0 ? 0 : -1
-                                    }
+                                             && (page.fetchedModels.length > 0 || showSaved)
+                                    model: showSaved ? [savedModel + "（当前保存）"].concat(page.fetchedModels) : page.fetchedModels
+                                    currentIndex: showSaved ? 0 : page.fetchedModels.indexOf(savedModel)
                                     onActivated: function(index) {
-                                        if (!page.selectedConfig) return
-                                        if (index >= 0 && index < page.fetchedModels.length)
-                                            page.updateSelected({ "model": page.fetchedModels[index] })
-                                        else if (index === 0 && page.selectedConfig.model)
-                                            page.updateSelected({ "model": page.selectedConfig.model })
+                                        const selected = index - (showSaved ? 1 : 0)
+                                        if (selected >= 0 && selected < page.fetchedModels.length)
+                                            page.updateSelected({ "model": page.fetchedModels[selected] })
                                     }
                                 }
                                 CjButton {
@@ -738,6 +714,14 @@ Item {
                                     compact: true
                                     text: page.revealKey ? "隐藏" : "显示"
                                     onClicked: page.revealKey = !page.revealKey
+                                }
+                                CjButton {
+                                    theme: page.theme
+                                    compact: true
+                                    text: "清除密钥"
+                                    visible: !!page.selectedConfig && page.selectedConfig.apiKeySet === true
+                                    enabled: !page.saving
+                                    onClicked: page.updateSelected({ "apiKey": "", "apiKeySet": false, "clearApiKey": true })
                                 }
                             }
 

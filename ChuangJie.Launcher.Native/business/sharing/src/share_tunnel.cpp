@@ -167,9 +167,15 @@ QString ShareTunnel::locate(const QString& cacheDirectory, const TunnelDistribut
         }
         return {};
     }
-    const QString bundled = QDir(cacheDirectory).filePath(QStringLiteral("../dependencies/cloudflared.exe"));
-    if (verifySha256(bundled, expected)) {
-        return QDir::cleanPath(bundled);
+    const QStringList bundledCandidates{
+        QDir(cacheDirectory).filePath(QStringLiteral("../../app/dependencies/cloudflared.exe")),
+        QDir(cacheDirectory).filePath(QStringLiteral("../../dependencies/cloudflared.exe")),
+        QDir(cacheDirectory).filePath(QStringLiteral("../dependencies/cloudflared.exe")),
+    };
+    for (const QString& bundled : bundledCandidates) {
+        if (verifySha256(bundled, expected)) {
+            return QDir::cleanPath(bundled);
+        }
     }
     if (!QDir().mkpath(cacheDirectory)) {
         if (error != nullptr) {
@@ -189,9 +195,14 @@ QString ShareTunnel::locate(const QString& cacheDirectory, const TunnelDistribut
 
 bool ShareTunnel::start(const QUrl& origin, const QString& cacheDirectory,
     const TunnelDistribution& distribution, QString* error, std::chrono::milliseconds timeout,
-    std::chrono::milliseconds pollInterval)
+    std::chrono::milliseconds pollInterval, const std::function<bool()>& cancelled)
 {
     stop();
+    if (cancelled && cancelled()) {
+        if (error != nullptr)
+            *error = QStringLiteral("分享隧道连接已取消。");
+        return false;
+    }
     const QString executable = locate(cacheDirectory, distribution, error);
     if (executable.isEmpty()) {
         return false;
@@ -220,6 +231,12 @@ bool ShareTunnel::start(const QUrl& origin, const QString& cacheDirectory,
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     QByteArray collected;
     while (std::chrono::steady_clock::now() < deadline) {
+        if (cancelled && cancelled()) {
+            if (error != nullptr)
+                *error = QStringLiteral("分享隧道连接已取消。");
+            stop();
+            return false;
+        }
         if (!process_->isRunning()) {
             collected.append(process_->takeOutput());
             const QString found = publicAddress(collected);

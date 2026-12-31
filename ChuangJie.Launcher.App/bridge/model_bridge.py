@@ -13,6 +13,8 @@ from pathlib import Path
 import re
 import sys
 
+# Windows portable Python uses a ._pth file that omits the script directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lora_bridge as base
 
 READS = {'describe', 'library', 'cover'}

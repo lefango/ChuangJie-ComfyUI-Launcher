@@ -109,16 +109,25 @@ def check_stream(stream, plan):
 
 def prepare_installer(root=ROOT):
     root = Path(root).resolve()
-    product = root / '成品'
+    source = Path(__file__).resolve().parents[1] if root == ROOT else root / '源码'
+    props = source / 'Directory.Build.props'
+    current = props.is_file()
+    version_file = props if current else source / 'ChuangJie.Launcher.App/ChuangJie.Launcher.App.csproj'
+    source_version = ET.parse(version_file).findtext('.//Version')
+    version_tuple(source_version)
+    product = root / '成品' / source_version if current else root / '成品'
     if product.is_symlink() or product.resolve() != product:
         raise ValueError('成品目录不能重定向到其他目录')
-    manifest = json.loads((product / '文件清单.json').read_text(encoding='utf-8-sig'))
+    manifest_file = product / '文件清单.json'
+    if not manifest_file.is_file() or manifest_file.resolve() != manifest_file:
+        raise ValueError('当前版本缺少有效的成品清单，请先构建安装程序')
+    manifest = json.loads(manifest_file.read_text(encoding='utf-8-sig'))
     version = manifest['Version']
     version_tuple(version)
-    source_version = ET.parse(root / '源码/ChuangJie.Launcher.App/ChuangJie.Launcher.App.csproj').findtext('.//Version')
     if source_version != version:
         raise ValueError('成品版本与当前源码版本不符，请先构建最新安装程序')
-    expected = f'创界ComfyUI启动器-{version}-win-x64-安装程序.exe'
+    expected = (f'ChuangJie-ComfyUI-Launcher-{version}-win-x64-Setup.exe' if current else
+                f'创界ComfyUI启动器-{version}-win-x64-安装程序.exe')
     info = manifest['Installer']
     if info['Path'] != expected:
         raise ValueError('只允许当前版本标准名称的EXE安装程序，禁止其他路径或文件')
@@ -130,7 +139,7 @@ def prepare_installer(root=ROOT):
         raise ValueError('成品中存在多个EXE，无法确定唯一最新安装程序')
     if type(info['Size']) is not int or info['Size'] <= 0 or not re.fullmatch('[0-9a-f]{64}', info['SHA256']):
         raise ValueError('安装程序清单中的大小或SHA-256无效')
-    notes_path = root / '文档/发布记录' / version / '发布说明.md'
+    notes_path = (source if current else root) / '文档/发布记录' / version / '发布说明.md'
     if notes_path.is_symlink() or not notes_path.is_file():
         raise ValueError('缺少本地审核的当前版本发布说明')
     notes = notes_path.read_text(encoding='utf-8-sig').strip()
@@ -146,6 +155,33 @@ def prepare_installer(root=ROOT):
 
 def prepare_release_source(plan, root=ROOT):
     from publish_source_release import prepare_source
+
+    if plan.path.name == plan.asset_name:
+        from create_source_archive import audit_content, git_head_files, validate_versions
+        import zipfile
+        import io
+
+        directory = plan.path.parent
+        manifest = json.loads((directory / '文件清单.json').read_text(encoding='utf-8-sig'))
+        archive = directory / source_asset_name(plan.version)
+        if archive.resolve() != archive or not archive.is_file():
+            raise ValueError('源码归档路径无效')
+        payload = archive.read_bytes()
+        if manifest['SourceArchive'] != {'Path': archive.name, 'Size': len(payload),
+                                         'SHA256': hashlib.sha256(payload).hexdigest()}:
+            raise ValueError('源码归档与成品清单不符')
+        files, metadata = git_head_files(Path(__file__).resolve().parents[1])
+        if manifest['SourceCommit'] != metadata['Commit']:
+            raise ValueError('成品提交与当前源码提交不符')
+        validate_versions(files, plan.version)
+        with zipfile.ZipFile(io.BytesIO(payload)) as package:
+            if len(package.namelist()) != len(files):
+                raise ValueError('源码 ZIP 文件数与当前提交不符')
+            for relative, data in files.items():
+                audit_content(relative, data)
+                if package.read(f'{archive.stem}/{relative}') != data:
+                    raise ValueError(f'源码 ZIP 文件与当前提交不符：{relative}')
+        return SourceArchive(plan.version, payload, metadata['Commit'], len(files))
 
     backups = Path(root).parent / '全部备份/创界启动器备份'
     for snapshot in sorted(backups.glob('*_北京时间'), reverse=True):

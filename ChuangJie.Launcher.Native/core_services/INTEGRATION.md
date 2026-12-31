@@ -38,8 +38,8 @@ ctest --test-dir .runtime/core-services/release --output-on-failure --parallel 3
 
 ## 共享入口
 
-1. 在 `ChuangJie.Launcher.Native/CMakeLists.txt` 加入 `core_services`，让共享 DLL 链接 `cj_core_platform`、`cj_core_composition` 和 `cj_core_bootstrap`。由 `cj_core_platform` 统一编译 `config_schema.cpp`、`process_runner.cpp`、`launch_service.cpp` 和 `network_transport.cpp`，从共享 DLL 的源列表移除这四个编译单元。
-2. 在 `ChuangJie.Launcher.Native/src/launcher_native.cpp` 接入 `CompositionService` 和 `cj::bootstrap::invoke`，将组合层与引导层 `operations()` 加入 `capabilities`。首装走 `bootstrap.environment.create`。若宿主通过普通 `environment.create` 调用首装，请在启动时注册执行器。已有低阶 `launch.start/status/logs/stop/release` 请求可继续通过同一个进程会话表处理。
-3. 沿用 `include/chuangjie_launcher_native.h` 的 ABI v1 导出、UTF-8 JSON 和现有内存释放规则。在公共调度层关联操作 ID，桥接进度、日志和取消。业务服务和 QML 使用同一调度层。
-4. 宿主持有每个环境的启动和变更互斥，串行处理内核切换、组件提交、回滚与启动。C# 与 Native 过渡期间，由宿主统一协调配置写入。Native 原子替换和锁保护 Native 调用。
-5. 组件版本目录及 SageAttention/Triton wheel 选择沿用现有可信托管目录。宿主把选定的版本、URL 和摘要交给 Native。SageAttention 仅在实际运行时和逐卡 CUDA 检查通过后启用。
+1. 共享 DLL 由 `CMakeLists.txt` 统一链接核心服务和业务路由。`cj_core_platform` 编译配置、进程、长会话和网络传输模块。[构建入口](../CMakeLists.txt)
+2. `launcher_native.cpp` 提供 ABI v1，`launcher_dispatcher.cpp` 维护活动环境、任务和会话。宿主通过 `runtime.configure` 传递路径，通过 `capabilities` 查询可用操作。低阶 ABI 调用继续使用各服务的显式参数。
+3. 桌面请求带 `desktop: true`、`op`、`requestId` 和 `payload`。调度层检查活动环境后，`desktop_dispatch.cpp` 从配置解析实际工具路径和版本目录。首装和创建环境调用 `bootstrap.environment.create`。组件切换按准备、校验、提交、释放执行，并保留上一套组件供恢复。
+4. Qt 在工作线程提交 UTF-8 JSON，按请求标识接收结果、进度与日志。`task.cancel` 按任务标识请求取消。所有 ABI 返回缓冲区使用 `cj_launcher_free` 释放。关停时宿主等待任务结束并释放进程会话。[接口定义](../include/chuangjie_launcher_native.h)
+5. 配置写入通过共享文件锁与原子替换保护。启动及需要停机的变更使用同一会话互斥机制。SageAttention 通过实际运行时和逐卡 CUDA 检查后启用。[桌面命令](../../ChuangJie.Launcher.Qt/命令接入.md)

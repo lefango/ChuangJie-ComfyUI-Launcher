@@ -16,12 +16,15 @@ Item {
     signal notify(string message)
 
     property var pendingContext: null
+    property var movePending: null
+    property var recovery: null
+    property bool libraryRefreshPending: false
     property string synchronizedEnvironment: ""
     property string environmentId: ""
     property var identity: null
     property bool connected: false
     property string status: "尚未选择环境，请先在启动器中选择环境。"
-    readonly property bool requestBusy: pendingContext !== null
+    readonly property bool requestBusy: pendingContext !== null || movePending !== null
     property string filter: "categories"
     property string categoryId: ""
     property string query: ""
@@ -45,8 +48,11 @@ Item {
     readonly property bool blockedByHost: launcherState.taskBusy || launcherState.running
                                            || launcherState.launchState === "Starting"
                                            || launcherState.launchState === "Stopping"
+    readonly property bool readOnlyService: !!identity && typeof identity.capabilities === "object"
+                                           && identity.capabilities !== null
+                                           && identity.capabilities.crossProcessLock === false
     readonly property bool canWrite: connected && !!identity && !blockedByHost && !requestBusy
-                                     && environmentReady
+                                     && environmentReady && !readOnlyService
     readonly property bool environmentReady: synchronizedEnvironment === environmentFingerprint
                                              && !launcherState.switchingEnvironment
     readonly property bool categoryOverview: filter === "categories" && categoryId.length === 0
@@ -64,30 +70,82 @@ Item {
     readonly property var visibleItems: {
         if (scope === "lora" || categoryId.length > 0) return items
         return items.filter(function(item) {
-            return !Array.isArray(item.categories) || item.categories.length === 0
+            return asList(item.categories).length === 0
         })
     }
     readonly property string environmentFingerprint: JSON.stringify([
         String(launcherState.currentProfileId || ""),
-        launcherState.environment ? String(launcherState.environment.comfyPath || "") : "",
-        launcherState.environment ? String(launcherState.environment.pythonPath || "") : "",
-        launcherState.launch ? String(launcherState.launch.extraModelPaths || "") : ""
+        environmentValue("comfyPath", "ComfyPath"),
+        environmentValue("pythonPath", "PythonPath"),
+        String(launchValue("extraModelPaths", "ExtraModelPaths")),
+        String(launchValue("host", "Host")),
+        String(launchValue("port", "Port")),
+        String(launchValue("outputDirectory", "OutputDirectory")),
+        normalizeValue(launchValue("extraArguments", "ExtraArguments"))
     ])
 
+    function isListLike(value) {
+        return Array.isArray(value)
+                || (!!value && typeof value === "object" && typeof value.length === "number")
+    }
+    function asList(value) {
+        if (launcherState && typeof launcherState.asList === "function")
+            return launcherState.asList(value)
+        return isListLike(value) ? Array.from(value) : []
+    }
+    function normalizeValue(value) {
+        if (value === undefined || value === null) return null
+        if (isListLike(value)) {
+            const list = asList(value)
+            const result = []
+            for (let index = 0; index < list.length; ++index)
+                result.push(normalizeValue(list[index]))
+            return result
+        }
+        if (typeof value === "object") {
+            if (value instanceof Date) return value.toISOString()
+            const result = {}
+            const keys = Object.keys(value)
+            for (let index = 0; index < keys.length; ++index)
+                result[keys[index]] = normalizeValue(value[keys[index]])
+            return result
+        }
+        return value
+    }
+    function environmentValue(camelName, pascalName) {
+        const environment = launcherState.environment || ({})
+        if (environment[camelName] !== undefined && environment[camelName] !== null)
+            return String(environment[camelName])
+        if (environment[pascalName] !== undefined && environment[pascalName] !== null)
+            return String(environment[pascalName])
+        return ""
+    }
+    function launchValue(camelName, pascalName) {
+        const launch = launcherState.launch || ({})
+        if (launch[camelName] !== undefined && launch[camelName] !== null)
+            return launch[camelName]
+        const environment = launcherState.environment || ({})
+        if (environment[camelName] !== undefined && environment[camelName] !== null)
+            return environment[camelName]
+        if (environment[pascalName] !== undefined && environment[pascalName] !== null)
+            return environment[pascalName]
+        return ""
+    }
     function newId(prefix) {
         return prefix + "-" + Date.now() + "-" + Math.floor(Math.random() * 1000000000)
     }
     function clone(value) {
-        return JSON.parse(JSON.stringify(value === undefined ? null : value))
+        return normalizeValue(value)
     }
     function stableIdentity(value) {
-        if (Array.isArray(value)) return "[" + value.map(stableIdentity).join(",") + "]"
-        if (value && typeof value === "object") {
-            return "{" + Object.keys(value).sort().map(function(key) {
-                return JSON.stringify(key) + ":" + stableIdentity(value[key])
+        const normalized = normalizeValue(value)
+        if (Array.isArray(normalized)) return "[" + normalized.map(stableIdentity).join(",") + "]"
+        if (normalized && typeof normalized === "object") {
+            return "{" + Object.keys(normalized).sort().map(function(key) {
+                return JSON.stringify(key) + ":" + stableIdentity(normalized[key])
             }).join(",") + "}"
         }
-        return JSON.stringify(value)
+        return JSON.stringify(normalized)
     }
     function categoryPath(id) {
         const parts = []
@@ -105,8 +163,10 @@ Item {
         return parts.join(" / ")
     }
     function queryPayload() {
+        const uncategorized = filter === "uncategorized"
+                || (filter === "categories" && categoryId.length === 0 && scope !== "lora")
         return {
-            "category": filter === "uncategorized" ? "uncategorized"
+            "category": uncategorized ? "uncategorized"
                         : filter === "categories" ? categoryId : "",
             "q": query.trim(),
             "offset": offset,
@@ -114,7 +174,20 @@ Item {
             "refresh": true
         }
     }
-    function request(operation, options) {
+    function recoveryQueryPayload(context) {
+        const uncategorized = context.filter === "uncategorized"
+                || (context.filter === "categories" && String(context.category || "").length === 0
+                    && scope !== "lora")
+        return {
+            "category": uncategorized ? "uncategorized"
+                        : context.filter === "categories" ? String(context.category || "") : "",
+            "q": String(context.query || ""),
+            "offset": Number(context.offset || 0),
+            "limit": 200,
+            "refresh": true
+        }
+    }
+    function request(operation, options, contextExtra) {
         if (requestBusy || !environmentReady) return false
         if (!environmentId) {
             status = "尚未选择环境。"
@@ -141,13 +214,15 @@ Item {
             "query": operation === "library" ? JSON.stringify(payload.query) : "",
             "coverKey": operation === "cover" ? payload.body.key : ""
         }
+        if (contextExtra && typeof contextExtra === "object")
+            pendingContext = Object.assign(pendingContext, contextExtra)
         const read = ["describe", "library", "cover"].includes(operation)
         requestTimeout.interval = read ? (scope === "lora" ? 45000 : 55000)
                                        : (scope === "lora" ? 130000 : 155000)
         requestTimeout.restart()
         if (!adapter.sendCommand("lora.request", payload)) {
             if (pendingContext && pendingContext.requestId === requestIdValue)
-                failRequest("宿主未接受资料库请求，请刷新后重试。")
+                failRequest("宿主未接受资料库请求，请刷新后重试。", "invalid_payload", false)
             return false
         }
         return true
@@ -161,26 +236,67 @@ Item {
                 && event.environmentId === pendingContext.environmentId
                 && environmentFingerprint === pendingContext.fingerprint
     }
-    function failRequest(message) {
+    function writeOperationName(operation) {
+        return ["model", "lora", "category", "covers", "delete-empty-category",
+                "delete-lora-file"].includes(String(operation || ""))
+    }
+    function handleTimeout() {
         const operation = pendingContext ? pendingContext.operation : ""
+        if (writeOperationName(operation)) {
+            failRequest("资料库写入超时，结果尚未确认；草稿已保留，请刷新核对资料与文件。",
+                        "timeout", true)
+        } else {
+            failRequest("资料库请求超时，请刷新重试。", "timeout", false)
+        }
+    }
+    function failRequest(message, code, uncertainWrite) {
+        const operation = pendingContext ? pendingContext.operation : ""
+        const hadRecovery = recovery !== null
         clearPending()
-        if (operation === "cover") {
-            if (editor && !localCoverData) localCoverError = message
+        if (hadRecovery) {
+            recovery = null
+            status = String(message || "刷新最新资料失败，草稿已保留。")
+            if (editor) {
+                editor = Object.assign({}, editor, {
+                    "saving": false,
+                    "message": status
+                })
+            }
             return
         }
-        if (operation === "describe") {
+        if (operation === "cover") {
+            if (editor && !localCoverData) localCoverError = String(message || "封面读取失败。")
+            return
+        }
+        const write = writeOperationName(operation)
+        const disconnectCodes = ["identity_mismatch", "environment_mismatch", "connection_error",
+            "timeout", "bridge_error", "offline_unproven", "service_missing",
+            "service_upgrade_required", "server_running", "invalid_environment"]
+        if (operation === "describe" || disconnectCodes.includes(String(code || ""))) {
             connected = false
             identity = null
         }
-        status = message
-        if (editor && editor.saving)
-            editor = Object.assign({}, editor, { "saving": false, "message": message })
+        let text = String(message || "资料库操作失败。")
+        if (uncertainWrite === true) {
+            const prefix = "写入结果尚未确认，请刷新核对资料与文件；草稿已保留，不会自动重试。"
+            if (text.indexOf("尚未确认") < 0 && text.indexOf("不确定") < 0)
+                text = prefix + (text.length > 0 ? " " + text : "")
+        }
+        status = text
+        if (editor && (editor.saving || write)) {
+            const next = { "saving": false, "message": text }
+            if (write) next.refreshBeforeSave = true
+            editor = Object.assign({}, editor, next)
+        }
+        if (operation === "library" && libraryRefreshPending && connected && environmentReady)
+            Qt.callLater(loadLibrary)
     }
     function refreshLibrary(force) {
         if (!environmentId || requestBusy) return
         if (!connected || force === true) {
             connected = false
             identity = null
+            recovery = null
             if (environmentReady) {
                 status = "正在连接资料库…"
                 request("describe", {})
@@ -190,10 +306,16 @@ Item {
         loadLibrary()
     }
     function loadLibrary() {
-        if (active && connected && !requestBusy)
-            request("library", { "query": queryPayload() })
+        if (!active || !connected || !environmentReady) return
+        if (requestBusy) {
+            libraryRefreshPending = true
+            return
+        }
+        libraryRefreshPending = false
+        request("library", { "query": queryPayload() })
     }
     function selectFilter(nextFilter, nextCategory) {
+        searchTimer.stop()
         filter = nextFilter === "uncategorized" ? "uncategorized" : "categories"
         categoryId = nextCategory !== undefined ? String(nextCategory || "") : ""
         offset = 0
@@ -204,15 +326,27 @@ Item {
         if (next === query) return
         query = next
         offset = 0
-        loadLibrary()
+        if (connected && active) {
+            searchTimer.restart()
+        } else {
+            libraryRefreshPending = true
+        }
     }
     function changePage(direction) {
-        if (!connected) return
+        if (!connected || requestBusy) return
         offset = Math.max(0, offset + direction * limit)
         loadLibrary()
     }
     function openEditor(kind, record) {
         if (!connected || !identity || requestBusy || !environmentReady) return
+        const recordState = String((record && record.state) || "")
+        if (kind !== "category" && (recordState === "missing" || recordState === "ambiguous"
+                || (record && (record.missing === true || record.ambiguous === true)))) {
+            notify(recordState === "ambiguous" || (record && record.ambiguous === true)
+                   ? "多个根目录存在同名模型，请先整理目录后再编辑。"
+                   : "模型文件缺失，无法打开编辑。")
+            return
+        }
         let base = clone(record || ({}))
         if (kind === "category" && !base.id)
             base.id = newId("category").replace(/[^a-zA-Z0-9]/g, "")
@@ -226,8 +360,10 @@ Item {
                 "cover": base.cover || null,
                 "trigger": String(base.trigger || ""),
                 "notes": String(base.notes || ""),
-                "categories": Array.isArray(base.categories) ? base.categories.slice() : []
+                "categories": asList(base.categories).map(function(value) { return String(value) })
             },
+            "editedFields": [],
+            "refreshBeforeSave": false,
             "saving": false,
             "message": "填写完成后点击保存。"
         }
@@ -248,6 +384,10 @@ Item {
     function closeEditor() {
         if (editor && editor.saving) return
         if (pendingContext && pendingContext.operation === "cover") clearPending()
+        if (recovery !== null) {
+            clearPending()
+            recovery = null
+        }
         editor = null
         confirmDelete = false
         resetCover()
@@ -273,33 +413,50 @@ Item {
         resetCover()
         updateEditorField("cover", null)
     }
+    function markEdited(field) {
+        if (!editor) return []
+        const fields = asList(editor.editedFields).slice()
+        if (fields.indexOf(field) < 0) fields.push(field)
+        return fields
+    }
     function updateEditorField(field, value) {
         if (!editor || editor.saving) return
         const values = clone(editor.values)
         values[field] = value
-        editor = Object.assign({}, editor, { "values": values, "message": "有未保存修改。" })
+        editor = Object.assign({}, editor, {
+            "values": values,
+            "editedFields": markEdited(field),
+            "message": "有未保存修改。"
+        })
     }
     function toggleEditorCategory(id) {
         if (!editor || editor.saving) return
         const values = clone(editor.values)
-        const list = Array.isArray(values.categories) ? values.categories.slice() : []
+        const list = asList(values.categories).slice()
         const index = list.indexOf(String(id))
         if (index >= 0) list.splice(index, 1)
         else list.push(String(id))
         values.categories = list
-        editor = Object.assign({}, editor, { "values": values, "message": "有未保存修改。" })
+        editor = Object.assign({}, editor, {
+            "values": values,
+            "editedFields": markEdited("categories"),
+            "message": "有未保存修改。"
+        })
     }
     function saveMetadata() {
         if (!editor || !editor.saving) return
         if (!canWrite) {
-            failRequest("当前无法写入资料库，请刷新后重试。")
+            failRequest("当前无法写入资料库，请刷新后重试。", "", false)
             return
         }
         const body = clone(editor.values)
         body.name = String(body.name || "").trim()
         body.revision = Number(editor.base.revision || 0)
         if (editor.base.id) body.id = String(editor.base.id)
-        if (editor.kind === "category") body.scope = categoryScope
+        if (editor.kind === "category") {
+            body.scope = categoryScope
+            body.parent = String(body.parent || "").trim() || null
+        }
         if (editor.kind === "lora") {
             body.file = String(editor.base.file || "")
             if (Object.prototype.hasOwnProperty.call(editor.base, "strength_model"))
@@ -311,42 +468,190 @@ Item {
         editor = Object.assign({}, editor, { "saving": true, "message": "正在保存…" })
         request(operation, { "body": body, "confirmed": true })
     }
+    function beginSaveAfterRefresh() {
+        if (!editor || !editor.saving) return
+        if (localCoverData) {
+            request("covers", { "body": { "data": localCoverData }, "confirmed": true })
+        } else {
+            saveMetadata()
+        }
+    }
     function saveEditor() {
         if (!editor || editor.saving || !canWrite) return
         if (!String(editor.values.name || "").trim()) {
             editor = Object.assign({}, editor, { "message": "请填写名称。" })
             return
         }
-        editor = Object.assign({}, editor, { "saving": true, "message": localCoverData ? "正在上传封面…" : "正在保存…" })
-        if (localCoverData)
-            request("covers", { "body": { "data": localCoverData }, "confirmed": true })
-        else saveMetadata()
+        editor = Object.assign({}, editor, {
+            "saving": true,
+            "message": editor.refreshBeforeSave ? "正在核对最新资料…"
+                       : localCoverData ? "正在上传封面…" : "正在保存…"
+        })
+        if (editor.refreshBeforeSave)
+            startConflictRecovery("save", editor.base.id)
+        else
+            beginSaveAfterRefresh()
     }
     function askDelete() {
-        if (!editor || editor.saving || !canWrite) return
+        if (!editor || !canWrite) return
         const base = editor.base
         if (editor.kind === "category" && Number(base.revision || 0) <= 0) return
-        if (editor.kind !== "category" && (scope !== "lora" || !base.file || base.legacy || base.missing)) return
+        if (editor.kind !== "category" && (scope !== "lora" || !base.file || base.legacy
+                || base.missing || base.ambiguous)) return
         confirmDelete = true
     }
     function deleteConfirmed() {
         if (!editor || editor.saving || !confirmDelete || !canWrite) return
+        confirmDelete = false
+        if (editor.refreshBeforeSave) {
+            editor = Object.assign({}, editor, { "saving": true, "message": "正在核对最新资料…" })
+            startConflictRecovery("delete", editor.base.id)
+            return
+        }
+        performDelete()
+    }
+    function performDelete() {
+        if (!editor || editor.saving || !canWrite) return
         const category = editor.kind === "category"
         const body = category
                 ? { "id": String(editor.base.id || ""), "revision": Number(editor.base.revision || 0) }
                 : { "file": String(editor.base.file || ""), "revision": Number(editor.base.revision || 0) }
         editor = Object.assign({}, editor, { "saving": true, "message": "正在删除…" })
-        confirmDelete = false
-        request(category ? "delete-empty-category" : "delete-lora-file", { "body": body, "confirmed": true })
+        request(category ? "delete-empty-category" : "delete-lora-file",
+                { "body": body, "confirmed": true })
+    }
+    function startConflictRecovery(action, recordId) {
+        if (!connected || !identity || requestBusy || !environmentReady || !editor) return
+        const recoveryFilter = filter
+        const recoveryQuery = query.trim()
+        const recoveryCategory = categoryId
+        recovery = {
+            "action": action,
+            "recordId": String(recordId || ""),
+            "filter": recoveryFilter,
+            "category": recoveryCategory,
+            "query": recoveryQuery,
+            "offset": 0,
+            "attempt": 0
+        }
+        request("library", { "query": recoveryQueryPayload(recovery) }, { "recovery": true })
+    }
+    function validLibraryResult(result) {
+        if (!result || typeof result !== "object") return false
+        if (!isListLike(result.categories) || !isListLike(result.items)) return false
+        const totalValue = Number(result.total)
+        if (!Number.isFinite(totalValue) || totalValue < 0) return false
+        if (result.offset !== undefined) {
+            const offsetValue = Number(result.offset)
+            if (!Number.isInteger(offsetValue) || offsetValue < 0) return false
+        }
+        if (result.limit !== undefined) {
+            const limitValue = Number(result.limit)
+            if (!Number.isInteger(limitValue) || limitValue < 1 || limitValue > 200) return false
+        }
+        return true
     }
     function applyLibraryResult(result) {
-        if (!result || typeof result !== "object") return
-        if (Array.isArray(result.categories))
-            categories = result.categories.filter(function(category) {
-                return String(category.scope || "") === categoryScope
-            })
-        if (Array.isArray(result.items)) items = result.items
+        if (!validLibraryResult(result)) return false
+        const nextCategories = asList(result.categories).filter(function(category) {
+            return String(category.scope || "") === categoryScope
+        })
+        const previousCategory = currentCategory
+        categories = nextCategories
+        items = asList(result.items)
         total = Math.max(0, Number(result.total) || 0)
+        offset = result.offset !== undefined ? Number(result.offset) : offset
+        limit = result.limit !== undefined ? Number(result.limit) : limit
+        if (categoryId.length > 0 && filter === "categories"
+                && !categories.some(function(category) { return String(category.id || "") === categoryId })) {
+            categoryId = previousCategory ? String(previousCategory.parent || "") : ""
+            offset = 0
+            libraryRefreshPending = true
+        } else if (offset >= total && offset > 0) {
+            offset = Math.max(0, Math.floor(Math.max(0, total - 1) / Math.max(1, limit)) * limit)
+            libraryRefreshPending = true
+        }
+        return true
+    }
+    function findRecoveryMatch() {
+        if (!recovery || !editor) return null
+        const recordId = String(recovery.recordId || "")
+        const wantedFile = String(editor.base.file || "")
+        if (editor.kind === "category")
+            return categories.find(category => String(category.id || "") === recordId) || null
+        for (let index = 0; index < items.length; ++index) {
+            const item = items[index]
+            if (wantedFile && String(item.file || "") === wantedFile) return item
+        }
+        return null
+    }
+    function handleRecoveryResult(event) {
+        const context = recovery
+        clearPending()
+        if (!context || !editor) {
+            recovery = null
+            return
+        }
+        if (!validLibraryResult(event.result)) {
+            recovery = null
+            status = "最新资料返回格式无效，草稿已保留。"
+            editor = Object.assign({}, editor, { "saving": false, "message": status })
+            return
+        }
+        categories = asList(event.result.categories).filter(function(category) {
+            return String(category.scope || "") === categoryScope
+        })
+        items = asList(event.result.items)
+        total = Math.max(0, Number(event.result.total) || 0)
+        const match = findRecoveryMatch()
+        if (!match) {
+            const nextOffset = Number(event.result.offset || 0) + items.length
+            const more = editor.kind !== "category" && nextOffset > context.offset && nextOffset < total
+            if (more) {
+                context.offset = nextOffset
+                request("library", { "query": recoveryQueryPayload(context) }, { "recovery": true })
+                return
+            }
+            recovery = null
+            status = context.action === "delete"
+                    ? "最新资料中已不存在该记录，无需重复删除；草稿已保留。"
+                    : "原记录已不存在，请关闭编辑器后重新打开或重新关联。"
+            editor = Object.assign({}, editor, {
+                "saving": false,
+                "refreshBeforeSave": true,
+                "message": status
+            })
+            return
+        }
+        const editedFields = asList(editor.editedFields)
+        const mergedBase = clone(match)
+        const latestValues = {
+            "name": String(mergedBase.name || ""),
+            "parent": mergedBase.parent ? String(mergedBase.parent) : "",
+            "cover": mergedBase.cover || null,
+            "trigger": String(mergedBase.trigger || ""),
+            "notes": String(mergedBase.notes || ""),
+            "categories": asList(mergedBase.categories).map(function(value) { return String(value) })
+        }
+        const draftValues = clone(editor.values)
+        for (let index = 0; index < editedFields.length; ++index) {
+            const field = editedFields[index]
+            if (Object.prototype.hasOwnProperty.call(draftValues, field))
+                latestValues[field] = draftValues[field]
+        }
+        mergedBase.revision = Number(mergedBase.revision || 0)
+        editor = Object.assign({}, editor, {
+            "base": mergedBase,
+            "values": latestValues,
+            "refreshBeforeSave": false,
+            "saving": true,
+            "message": context.action === "delete" ? "正在核对后删除…" : "正在核对后保存…"
+        })
+        recovery = null
+        if (context.action === "delete")
+            Qt.callLater(performDelete)
+        else
+            Qt.callLater(beginSaveAfterRefresh)
     }
     function handleResult(event) {
         if (event.type !== resultType || !matchesPending(event)) return
@@ -361,7 +666,12 @@ Item {
         if (event.ok !== true || event.mode === "conflict" || event.mode === "error") {
             const message = typeof event.error === "string"
                     ? event.error : (event.error && event.error.message ? event.error.message : "资料库操作失败。")
-            failRequest(message)
+            const code = String(event.code || (event.error && event.error.code) || "")
+            failRequest(message, code, event.uncertain === true)
+            return
+        }
+        if (context.recovery) {
+            handleRecoveryResult(event)
             return
         }
         clearPending()
@@ -372,7 +682,7 @@ Item {
                     || typeof candidate.userDirectory !== "string"
                     || typeof candidate.userId !== "string"
                     || typeof candidate.libraryPath !== "string"
-                    || !Array.isArray(candidate.roots)) {
+                    || !isListLike(candidate.roots) || asList(candidate.roots).length === 0) {
                 status = "宿主未提供完整资料库身份，已停用编辑。"
                 connected = false
                 identity = null
@@ -389,8 +699,12 @@ Item {
                 Qt.callLater(loadLibrary)
                 return
             }
-            applyLibraryResult(event.result)
-            status = ""
+            if (!applyLibraryResult(event.result)) {
+                status = "资料库返回格式无效，请刷新重试。"
+                return
+            }
+            status = readOnlyService ? "当前服务不支持跨进程锁，资料库仅供浏览。" : ""
+            if (libraryRefreshPending) Qt.callLater(loadLibrary)
             return
         }
         if (context.operation === "covers") {
@@ -435,6 +749,8 @@ Item {
                 "base": event.result && typeof event.result === "object"
                         ? clone(event.result) : editor.base,
                 "saving": false,
+                "editedFields": [],
+                "refreshBeforeSave": false,
                 "message": "保存已完成。"
             })
         }
@@ -447,6 +763,10 @@ Item {
             synchronizedEnvironment = environmentFingerprint
             environmentId = String(launcherState.currentProfileId || "")
             clearPending()
+            searchTimer.stop()
+            movePending = null
+            recovery = null
+            libraryRefreshPending = false
             identity = null
             connected = false
             categories = []
@@ -479,26 +799,50 @@ Item {
     }
 
     Timer {
+        id: searchTimer
+        interval: 300
+        onTriggered: view.loadLibrary()
+    }
+    Timer {
         id: requestTimeout
-        onTriggered: view.failRequest("资料库请求超时，请刷新后核对结果。")
+        onTriggered: {
+            if (view.movePending) {
+                view.movePending = null
+                view.status = "移动结果尚未确认，请核对文件并刷新。"
+            } else {
+                view.handleTimeout()
+            }
+        }
     }
 
     Connections {
         target: view.adapter
         function onEventReceived(event) {
             const type = String(event.type || "")
-            if (type === "toast" && event.command === "lora.request" && view.matchesPending(event)
-                    && ["unsupported_command", "invalid_payload", "identity_mismatch",
-                        "environment_switching"].includes(String(event.code || ""))) {
-                view.failRequest(String(event.message || "当前宿主未接受资料库请求。"))
+            if (type === "toast" && event.severity === "error") {
+                if (event.command === "lora.request" && view.pendingContext
+                        && event.requestId === view.pendingContext.requestId) {
+                    view.failRequest(String(event.message || "资料库请求失败。"), String(event.code || ""), false)
+                } else if (event.command === "models.move" && view.movePending
+                           && event.requestId === view.movePending.requestId) {
+                    requestTimeout.stop()
+                    view.movePending = null
+                    view.status = String(event.message || "移动失败，请检查文件。")
+                }
                 return
             }
             if (type === "models.moved") {
-                if (view.active && view.environmentReady && String(event.environmentId || "") === view.environmentId
-                        && String(event.scope || "") === view.scope) {
-                    view.query = ""
-                    view.selectFilter("categories", String(event.category || ""))
+                if (!view.environmentReady || String(event.environmentId || "") !== view.environmentId
+                        || String(event.scope || "") !== view.scope) return
+                if (view.movePending && event.requestId !== view.movePending.requestId) return
+                if (view.movePending) requestTimeout.stop()
+                view.movePending = null
+                if (event.ok !== true) {
+                    view.status = String(event.error || "部分模型未能移入，请核对文件。")
+                    return
                 }
+                view.query = ""
+                view.selectFilter("categories", String(event.category || ""))
                 return
             }
             view.handleResult(event)
@@ -531,13 +875,22 @@ Item {
                 return
             }
             const payload = {
+                "requestId": view.newId("move"),
                 "environmentId": view.environmentId,
                 "scope": view.scope,
                 "category": view.categoryId,
                 "expectedIdentity": view.clone(view.identity)
             }
-            if (view.adapter.submitFiles("models.move", payload, drop.urls))
+            view.movePending = payload
+            requestTimeout.interval = 155000
+            requestTimeout.restart()
+            if (view.adapter.submitFiles("models.move", payload, drop.urls)) {
                 drop.acceptProposedAction()
+            } else {
+                requestTimeout.stop()
+                view.movePending = null
+                view.status = "未能提交移动请求，请检查文件路径。"
+            }
         }
     }
 
@@ -1004,8 +1357,8 @@ Item {
                             CjSwitch {
                                 theme: view.theme
                                 accessibleLabel: view.categoryPath(categoryCheckRow.modelData.id)
-                                checked: view.editor && Array.isArray(view.editor.values.categories)
-                                         && view.editor.values.categories.indexOf(String(categoryCheckRow.modelData.id)) >= 0
+                                checked: !!view.editor && view.asList(view.editor.values.categories)
+                                         .includes(String(categoryCheckRow.modelData.id))
                                 enabled: !!view.editor && !view.editor.saving
                                 onToggled: view.toggleEditorCategory(String(categoryCheckRow.modelData.id))
                             }
@@ -1090,7 +1443,7 @@ Item {
                     visible: !!view.editor
                            && (view.editor.kind === "category" ? view.editor.base.revision > 0
                                : view.scope === "lora" && !!view.editor.base.file
-                                 && !view.editor.base.legacy && !view.editor.base.missing)
+                                 && !view.editor.base.legacy && !view.editor.base.missing && !view.editor.base.ambiguous)
                     theme: view.theme
                     compact: true
                     destructive: true

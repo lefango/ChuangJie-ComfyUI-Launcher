@@ -1,6 +1,6 @@
 # 创界 ComfyUI 启动器
 
-面向 Windows x64 的 ComfyUI 桌面启动器。它把 ComfyUI 环境、插件、模型、工作画布和运行日志集中在一个 WPF/WebView2 应用中，并通过独立环境配置减少不同 ComfyUI 实例之间的依赖冲突。
+面向 Windows x64 的 ComfyUI 桌面启动器，使用 C++23 和 Qt Quick/QML。它把 ComfyUI 环境、插件、模型、工作画布和运行日志集中在一个应用中，通过独立环境配置减少不同 ComfyUI 实例之间的依赖冲突。ComfyUI 原版画布由 WebView2 加载。
 
 ## 功能
 
@@ -27,58 +27,43 @@
 
 ## 发布与升级
 
-Windows x64 完整安装程序发布在[旧仓库 Releases](https://github.com/lefango/ChuangJie-ComfyUI-Launcher/releases)。启动器 0.8.8、0.9.0、0.9.1 和 0.9.2 使用该仓库的正式 Release 更新通道。0.8.9 使用了新仓库更新通道，需从旧仓库手动下载并覆盖安装 0.9.2 一次。升级时选择原安装目录，启动器配置和 ComfyUI 用户数据会保留。详见[0.9.2 发布说明](文档/发布记录/0.9.2/发布说明.md)。
+Windows x64 完整安装程序、便携版、源码和 SHA-256 校验信息可从项目 Releases 获取。覆盖安装时选择原安装目录。0.8.9 使用另一个仓库的更新通道，从该版本升级时请手动运行安装程序。详情见 [Releases](https://github.com/lefango/ChuangJie-ComfyUI-Launcher/releases) 和 [0.9.3 发布说明](文档/发布记录/0.9.3/发布说明.md)。
 
 ## 从本仓库构建
 
-### 前端
+### Qt 桌面宿主
 
-需要 Node.js 和 npm。在仓库根目录执行：
+正式宿主使用 Visual Studio x64 C++ 构建工具、CMake、Ninja、Qt 6.12.1 MSVC x64 和 Microsoft.Web.WebView2 1.0.4443.33 SDK。Qt 套件需包含 Quick Controls、Quick Dialogs 和 Multimedia。配置 CMake 时将 `CMAKE_PREFIX_PATH` 指向 Qt 套件，将 `WEBVIEW2_SDK_ROOT` 指向 NuGet 包解压目录。完整构建命令见 [Qt 宿主开发文档](ChuangJie.Launcher.Qt/README.md#构建环境)。
 
-```powershell
-npm ci --prefix .\frontend
-npm run build --prefix .\frontend
-```
-
-前端使用 React、TypeScript 和 Vite。构建产物位于 `frontend/dist/`。
-
-### 启动器项目
-
-需要 .NET 10 SDK。项目会在构建时自动构建并装配前端：
-
-```powershell
-dotnet build .\ChuangJie.Launcher.App\ChuangJie.Launcher.App.csproj -c Release
-```
-
-如果已经有可用的 `frontend/dist/`，可以跳过前端构建：
-
-```powershell
-dotnet build .\ChuangJie.Launcher.App\ChuangJie.Launcher.App.csproj -c Release -p:LauncherBuildFrontend=false
-```
+发布配置使用 `CMAKE_BUILD_TYPE=Release` 和 `BUILD_TESTING=OFF`。同一构建输出桌面 EXE 和 Native DLL。
 
 ### Windows x64 安装包
 
-完整安装包由 `工具/构建成品.ps1` 生成。它会发布 self-contained 的 `win-x64` 应用，构建 Qt 原生后端，装配 WebView2 和内置资源，生成安装内容清单与 SHA-256，并调用 Inno Setup 6 生成安装器。
+使用 PowerShell 7 运行 `工具/构建成品.ps1`。脚本接收 Qt Release 构建目录，装配 Qt 和 WebView2 运行依赖，使用 .NET 10 SDK 发布自包含的扩展宿主和分享密码工具，并调用 Inno Setup 6。成品默认写入仓库上一级的 `成品/0.9.3/`。
 
-需要准备 .NET 10 SDK、Node.js/npm、Qt 6.12.1 MSVC x64、CMake、Ninja、Visual Studio x64 构建环境、Visual C++ x64 运行库文件和 Inno Setup 6。`ToolsRoot` 下需要能找到 `CMake_64\bin\cmake.exe` 和 `Ninja\ninja.exe`。下面的 Visual Studio、Qt 和运行库路径只是示例，请替换为本机实际路径。
+参数中的路径按本机构建环境填写。Qt 套件不含 WebP 插件时，通过 `-WebPPlugin` 提供匹配 Qt 版本和架构的 `qwebp.dll`。
 
 ```powershell
 pwsh -NoProfile -File .\工具\构建成品.ps1 `
+  -QtBuildDir ".runtime/qt-host/release/build" `
   -IsccPath "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
   -QtRoot "D:\Qt\6.12.1\msvc2022_64" `
-  -ToolsRoot "D:\Qt" `
-  -VcVarsPath "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" `
-  -CrtRoot "C:\path\to\MSVC\x64\Microsoft.VC143.CRT"
+  -WebView2SdkRoot "D:\packages\Microsoft.Web.WebView2.1.0.4443.33" `
+  -WebView2Bootstrapper "D:\packages\MicrosoftEdgeWebView2Setup.exe" `
+  -WebView2Runtime "D:\packages\MicrosoftEdgeWebView2RuntimeInstallerX64.exe" `
+  -Cloudflared "D:\packages\cloudflared-2026.12.0.exe" `
+  -LegacyPayload "D:\packages\0.9.2" `
+  -CrtRoot "C:\path\to\MSVC\x64\Microsoft.VC145.CRT"
 ```
 
-也可以单独使用 `工具/构建原生后端.ps1` 构建 Qt/C++ 后端。完整安装包的临时构建目录位于 `.runtime/`，构建脚本会在流程完成后清理成功的临时目录。
+安装版与便携版使用相同的目录布局，启动入口为 `app/创界ComfyUI启动器.exe`。配置、模型、素材和扩展分别放在安装根目录下的 `data`、`mods`、`materials` 和 `extensions`。
 
 ## 主要目录
 
-- `ChuangJie.Launcher.App/`：Windows WPF 宿主、WebView2 桥接、启动与更新流程
-- `ChuangJie.Launcher.Core/`：环境、进程、插件、模型、素材、更新和配置服务
-- `ChuangJie.Launcher.Native/`：Qt 6 / C++23 原生后端
-- `frontend/`：React 前端和画布页面
+- `ChuangJie.Launcher.Qt/`：Qt Quick/QML 桌面宿主及 Native ABI 客户端
+- `ChuangJie.Launcher.Native/`：C++23 核心与业务服务、原生 ABI
+- `ChuangJie.Launcher.App/` 和 `ChuangJie.Launcher.Core/`：旧版宿主、兼容性组件和验收代码
+- `frontend/`：旧版 React 前端和共享素材
 - `bundles/`：随启动器分发的 ComfyUI 节点包
 - `工具/`：构建、装配、安装和验收脚本
 

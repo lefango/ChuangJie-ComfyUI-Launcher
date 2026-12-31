@@ -634,8 +634,23 @@ QJsonObject statusFor(const Session& session)
 
 } // namespace
 
-QJsonObject start(const QJsonObject& request)
+QJsonObject start(const QJsonObject& request, CancelledCallback cancelled)
 {
+    const auto cancellationRequested = [&cancelled] {
+        if (!cancelled) {
+            return false;
+        }
+        try {
+            return cancelled();
+        } catch (...) {
+            return true;
+        }
+    };
+    if (cancellationRequested()) {
+        return errorResponse(
+            QStringLiteral("cancelled"),
+            QStringLiteral("ComfyUI launch was cancelled"));
+    }
     const QJsonValue executableValue = request.value(QStringLiteral("executable"));
     const QJsonValue argumentsValue = request.value(QStringLiteral("arguments"));
     const QJsonValue workingDirectoryValue = request.value(QStringLiteral("workingDirectory"));
@@ -728,8 +743,30 @@ QJsonObject start(const QJsonObject& request)
 
     {
         std::unique_lock lock(session->mutex);
-        session->changed.wait_for(lock, std::chrono::seconds(31), [&session] { return session->startComplete; });
-        if (!session->startComplete || !session->startSucceeded) {
+        const auto ready = [&session] { return session->startComplete; };
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(31);
+        while (!session->startComplete
+               && std::chrono::steady_clock::now() < deadline) {
+            session->changed.wait_for(lock, std::chrono::milliseconds(100));
+            if (!session->startComplete && cancellationRequested()) {
+                session->stopRequested = true;
+                session->changed.notify_all();
+                break;
+            }
+        }
+        if (cancellationRequested() && !session->startComplete) {
+            // Let the worker observe the stop request and finish its process
+            // handshake before reporting the cancellation to the host.
+            session->changed.wait_for(
+                lock, std::chrono::seconds(5), ready);
+        }
+        const bool cancelledLaunch = cancellationRequested();
+        if (cancelledLaunch) {
+            session->stopRequested = true;
+        }
+        if ((!session->startComplete || !session->startSucceeded)
+            && !cancelledLaunch) {
             lock.unlock();
             {
                 std::lock_guard joinLock(session->joinMutex);
@@ -746,6 +783,24 @@ QJsonObject start(const QJsonObject& request)
             return errorResponse(
                 failure.value(QStringLiteral("errorCode")).toString(QStringLiteral("process_start_failed")),
                 failure.value(QStringLiteral("errorMessage")).toString(QStringLiteral("unable to start ComfyUI")));
+        }
+        if (cancelledLaunch) {
+            lock.unlock();
+            {
+                std::lock_guard joinLock(session->joinMutex);
+                if (session->worker.joinable()) {
+                    session->worker.join();
+                }
+            }
+            {
+                std::lock_guard registryLock(sessionRegistry().mutex);
+                sessionRegistry().sessions.remove(session->id);
+            }
+            QJsonObject response = errorResponse(
+                QStringLiteral("cancelled"),
+                QStringLiteral("ComfyUI launch was cancelled"));
+            response.insert(QStringLiteral("sessionId"), session->id);
+            return response;
         }
     }
     return statusFor(*session);

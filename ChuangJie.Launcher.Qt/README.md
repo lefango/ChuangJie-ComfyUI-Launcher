@@ -39,7 +39,7 @@ cmd /c ('call "' + $vcVars + '" && "' + $cmake + '" -E chdir "' + $debugBuild + 
 
 CTest 以 offscreen 平台和 Basic 控件样式运行，并给测试进程设置 Qt `bin` 目录的 `PATH`。QtTest 详细结果写到 `.runtime/qt-host/build-debug/bin/smoke-output.txt`。覆盖项包括控件鼠标点击、启动失败及重试、启动/停止/取消、状态快照、进度与日志、进度终止事件匹配、导航、环境标识、命令白名单、旧环境拒绝、本地文件接受与远端 URL 拒绝，以及活动任务和失败态下关闭收束。启用测试时还会通过本地 Python fixture 验证真实 Native 启停、运行时切换主题、尾部日志和会话释放。
 
-默认入口使用 Native ABI v1。`--mock` 显式选择模拟后端，`--demo-failure` 让模拟后端第一次启动失败，`--smoke` 运行 CTest 对应的交互 smoke。
+只有启用测试的构建提供以下选项。`--mock` 显式选择模拟后端，`--demo-failure` 让模拟后端第一次启动失败，`--smoke` 运行 CTest 对应的交互 smoke。
 
 ```powershell
 $debugExe = Join-Path $debugBuild 'bin\ChuangJie.Launcher.Qt.exe'
@@ -54,11 +54,13 @@ try {
 }
 ```
 
-`--data-root` 指向启动器数据目录，Qt 宿主从其中读取和保存 `settings.json`，并将 WebView2 用户数据放入 `webview2\`。开发和测试时为每个场景选取 `.runtime` 下独立的数据根目录，并为真实后端提供隔离的环境路径。未传该参数时，正式宿主使用可执行文件同目录的 `data`，烟雾测试使用临时隔离目录。Qt 启动器读取 `ActiveProfileId` 对应的 `Profiles` 项，使用该项的 `PythonPath`、`ComfyPath` 和 `Launch` 设置。
+`--data-root` 指向启动器数据目录，Qt 宿主从其中读取和保存 `settings.json`，并将 WebView2 用户数据放入 `webview2\`。开发和测试时为每个场景选取 `.runtime` 下独立的数据根目录，并为真实后端提供隔离的环境路径。正式安装时可执行文件位于 `app/`，默认数据目录位于安装根目录的 `data/`。宿主也识别旧版中文目录。显式指定数据目录时，宿主将其父目录作为模型、素材和扩展的根目录，验收时要隔离整个父目录。Qt 启动器读取 `ActiveProfileId` 对应的 `Profiles` 项，使用该项的 `PythonPath`、`ComfyPath` 和 `Launch` 设置。
 
-主题存入 settings.json 的 Theme。窗口几何、智能体工作区和草稿保存到数据根目录下的 state/qml-local-state.json。智能体页面可显式选择旧版 localStorage 导出的 JSON。运行状态、实时日志和错误显示在启动台与控制台。界面按会话游标增量读取 Native 日志，并将会话输出追加到数据根目录的 logs/yyyy-MM-dd.log。控制台可以清空屏幕显示，也可以通过系统对话框保存当前缓冲区。画布只在服务 readiness 检查成功后连接到该会话地址，WebView2 profile 位于数据目录下的 webview2。关闭窗口会停止并释放 Native session。
+主题存入 `settings.json` 的 `Theme`。窗口几何、活动会话、草稿和待重试的消息保存在 `state/qml-local-state.json`。智能体会话和模板由 Native 写入 `ai/agents-workspace.json` 和 `ai/prompt-templates.json`。首次访问智能体时读取旧 Qt 状态和旧版 WebView2 的两项 localStorage，按 ID 合并资料。也可选择旧版导出的 JSON 手动导入。运行状态、实时日志和错误显示在启动台与控制台。界面按会话游标增量读取 Native 日志，并将会话输出追加到数据根目录的 logs/yyyy-MM-dd.log。控制台可以清空屏幕显示，也可以通过系统对话框保存当前缓冲区。画布只在服务 readiness 检查成功后连接到该会话地址，WebView2 profile 位于数据目录下的 webview2。关闭窗口会停止并释放 Native session。
 
 ## Release 与独立部署
+
+正式安装程序和便携包使用仓库的[成品装配脚本](../工具/构建成品.ps1)。下列命令用于检查 Qt 桌面宿主与 Native DLL，完整装配还需包括 Python 桥接脚本、内置节点、分享服务、扩展宿主、运行库与许可证。若中文 MSVC 的 `/showIncludes` 前缀识别异常，使用 `ninja -t deps` 检查主程序对象的依赖记录，并在修复工具链配置后执行干净重建。
 
 Release 正式运行目标关闭 smoke 代码后构建，并使用 `windeployqt` 收集 Qt Quick 运行依赖。
 
@@ -75,25 +77,23 @@ $windeployqt = Join-Path $qtRoot 'bin\windeployqt.exe'
 
 部署时确认 imageformats/qwebp.dll 来自与应用匹配的 Qt 6.12.1 x64 套件，三套内置场景图使用 WebP。Qt Multimedia 用于 Tela 和输出视频预览，部署目录应包含 windeployqt 收集的多媒体依赖。
 
-Release executable 路径为 `.runtime/qt-host/release/build/bin/ChuangJie.Launcher.Qt.exe`。独立部署路径为 `.runtime/qt-host/release/standalone/ChuangJie.Launcher.Qt.exe`。Native DLL 与 EXE 同目录。运行独立部署版本时可使用干净的系统 `PATH`，不需要把 Qt 安装目录加入全局环境。
+Release 可执行文件路径为 `.runtime/qt-host/release/build/bin/ChuangJie.Launcher.Qt.exe`。独立部署路径为 `.runtime/qt-host/release/standalone/ChuangJie.Launcher.Qt.exe`。Native DLL 与 EXE 同目录。运行独立部署版本时可使用干净的系统 `PATH`，不需要把 Qt 安装目录加入全局环境。
 
 ## 后端接口
 
-`LauncherAdapter` 通过引用持有 `LauncherBackend`。`main.cpp` 先构造后端，再构造 adapter，最后构造 QML engine，确保依赖对象的析构顺序安全。后端方法在 GUI 线程接收 `requestSnapshot()`、`execute(command, payload)`、`submitFiles(command, payload, localPaths)` 与 `requestShutdown()`。异步工作完成后通过 `eventReceived(event)` 回传状态或结果，所有关闭工作完成后发出 `shutdownComplete()`。正式入口默认构造 NativeLauncherBackend，Mock 与正式后端通过同一接口向 QML 派发状态。
+正式构建使用 `NativeLauncherBackend`。主程序依次创建后端、`LauncherAdapter` 和 QML 引擎。窗口与本地对话框由 GUI 线程处理。适配器检查命令、请求大小、参数、当前环境以及文件 URL，再将请求交给后端。具体调用和结果见[宿主命令接入](命令接入.md)。
 
-模拟后端覆盖启停、启动失败与重试、取消、环境切换、会话内设置、设备样例和日志清空。模型和 Tela 文件入口返回文件校验反馈。具体覆盖范围见[宿主命令接入](命令接入.md)。
+桌面程序和 `ChuangJie.Launcher.Native.dll` 由同一 CMake 工程生成，两者放在同一目录。ABI v1 使用 UTF-8 JSON，入口包括 `cj_launcher_abi_version`、`cj_launcher_invoke`、`cj_launcher_poll_event`、`cj_launcher_free` 和 `cj_launcher_shutdown`。调用方复制结果后用 DLL 提供的释放函数归还缓冲区。耗时服务在工作线程运行，Qt 定时读取进度、日志与结果事件，通过请求标识和环境标识匹配页面。取消请求可在原任务运行期间提交。退出时停止接收新请求，取消任务、停止并释放会话，等待线程退出后卸载 DLL。
 
-Native ABI v1 由同一 CMake 构建生成 `ChuangJie.Launcher.Native.dll`，与 Qt 可执行文件输出到同一个 `bin` 目录。Qt 后端通过 `cj_launcher_abi_version`、`cj_launcher_invoke` 和 `cj_launcher_free` 读取 ABI 版本并调用配置读写与 launch session 的 start、status、stop、release 接口。启动参数以 `-u main.py --disable-auto-launch` 开头，再附加监听地址、端口和配置的启动选项。服务 readiness 成功后，画布加载该 session 返回的 ComfyUI 地址。状态、进度和增量日志由 session status 响应更新，界面展示在启动台和运行日志页。关闭宿主会停止并释放 session。
+模型与 Tela 导入走 `submitFiles`。适配器只接收现有本地文件，按命令限制类型、数量和大小。模型写入前复核环境与资料库身份，写入结果不确定时需要刷新核对。图片资料库和分类封面沿用旧版的 64 MiB 上限，本地文件通过媒体桥转换成 Data URL。原版画布使用 WebView2 访问当前已就绪的 ComfyUI 会话，HTTP 与 WebSocket 共用会话地址。
 
-模型和 Tela 的文件拖放入口把本地 URL 列表交给 `submitFiles`，adapter 再限制命令、环境、文件类型和数量后传递本地路径。素材图片和分类封面由 Qt 读取本地文件，校验格式和旧版的 64 MiB 上限，保留原始字节并转换为 `materials.request` 所需的 Data URL。素材页逐张打开拖入的图片，保存失败时保留待同步的修改。普通 `{command,payload}` JSON 消息不接受额外脚本字段，也不能代替文件对象通道。
+启动器检查 GitHub 正式版本，API 限流时从发布页读取 `CHUANGJIE_UPDATE_V1`。仅当卸载注册表、实际启动目录和数据目录指向同一套安装时，才可执行覆盖更新。更新等待 ComfyUI 停止和后台任务结束，下载后核对文件大小及 SHA-256。便携版通过发布页获取更新。
 
 ## 迁移验收范围
 
-旧版 20 条路由均有 Qt 页面入口。组件、版本、插件、模型、素材、AI 与 Tela 的真实业务结果依赖共享 Native ABI 接入。当前独立 Qt 构建可验证页面导航、草稿、文件选择和边界校验、服务失败反馈，以及真实配置、会话与原版画布。模型封面可选择和预览，上传及卡片缩略图依赖资料服务。
+使用隔离数据根、独立 ComfyUI 和正式部署目录。检查 20 个页面在 Gold、Aurora、Nebula 下的导航与首帧，旧 Light 的显示与首次读取前后配置哈希，以及修改主题后重启的持久化。单独运行模块级 `all_qmllint`、Qt CTest 和 Native CTest。
 
-Qt 6.12.1、MSVC x64 与 Ninja 的 Release 构建、模块级 qmllint 和 CTest 在隔离目录中通过。截图采集覆盖三个主题、20 条路由、1280×800 和 1040×680 两种逻辑尺寸，以及 200% DPI 和 Qt 150% 缩放。WPF 对照仍可见侧栏图标、部分字号与间距、设置表单和业务数据状态的差异。
-
-真实会话验收使用隔离 Python fixture 验证启停、末尾日志、取消、异常后重试和退出，以及 WebView2 同源 HTTP POST 与 WebSocket。正式宿主已验证运行时改主题、保存失败恢复、重启读取主题、日期日志和系统日志保存。环境管理使用两个隔离目录验证了环境切换、路径编辑、重启恢复、移除配置，以及系统目录对话框的取消和导入。无限画布已验证初次绘制、拖动、缩放和重置。ComfyUI 自身的依赖安装、GPU 和实际工作流需要在集成后使用独立 ComfyUI 环境验收。
+实际会话验收覆盖 GPU 探测、启动中取消、重新启动、就绪后加载原版画布、执行工作流、停止、退出释放及日志。业务验收需要核对文件、数据库和服务返回值，包括旧会话与模板、配置保存、模型与素材、组件和插件、扩展、分享与视频任务。使用带真实模型的服务验证 AI 和视频推理。安装与覆盖升级时核对保留目录、卸载行为和更新信息。
 
 ## Qt 参考
 

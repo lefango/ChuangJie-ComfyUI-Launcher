@@ -4,6 +4,7 @@
 #include "../LauncherLocalStore.hpp"
 #include "../MockLauncherBackend.hpp"
 #include "../NativeLauncherBackend.hpp"
+#include "cj/native/launcher_paths.hpp"
 
 #include <QColor>
 #include <QCoreApplication>
@@ -21,6 +22,7 @@
 #include <QJsonObject>
 #include <QMetaObject>
 #include <QMimeData>
+#include <QQmlApplicationEngine>
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QSet>
@@ -97,7 +99,7 @@ void LauncherSmoke::testCommandAndEventBoundaries()
     QVERIFY(!visibleProfiles.isEmpty());
 
     QCOMPARE(m_adapter.snapshot().value(QStringLiteral("appVersion")).toString(),
-             QStringLiteral("0.9.2"));
+             QStringLiteral(CJ_LAUNCHER_VERSION));
     QVERIFY(!m_adapter.sendCommand(QStringLiteral("localAi.chat")));
     QVERIFY(!m_adapter.sendCommand(QStringLiteral("launcher.start"), {
         {QStringLiteral("profileId"), QStringLiteral("stale-profile")},
@@ -253,11 +255,24 @@ void LauncherSmoke::testMaterialImagePreparationAndDrop()
     QVERIFY(media->prepareMaterialImage(QUrl::fromLocalFile(invalid.fileName()))
                 .contains(QStringLiteral("error")));
 
-    QVERIFY(QMetaObject::invokeMethod(m_root, "navigateTo", Qt::DirectConnection,
+    const auto paths = cj::native::resolveLauncherPaths(
+        QCoreApplication::applicationDirPath(), fixture.filePath(QStringLiteral("data")));
+    NativeLauncherBackend backend(paths, true);
+    QVERIFY2(backend.ready(), qPrintable(backend.startupError()));
+    LauncherLocalStore store(paths.dataRoot);
+    LauncherMediaBridge bridge(paths.installationRoot, paths.imageLibraryRoot);
+    LauncherAdapter adapter(backend, &store, &bridge);
+    QQmlApplicationEngine engine;
+    engine.setInitialProperties({{QStringLiteral("adapter"), QVariant::fromValue(&adapter)}});
+    engine.loadFromModule("ChuangJie.Launcher", "Main");
+    QVERIFY(!engine.rootObjects().isEmpty());
+    QObject* root = engine.rootObjects().constFirst();
+    adapter.initialize();
+    QVERIFY(QMetaObject::invokeMethod(root, "navigateTo", Qt::DirectConnection,
                                      Q_ARG(QVariant, QStringLiteral("materials"))));
-    auto* window = qobject_cast<QQuickWindow*>(m_root);
+    auto* window = qobject_cast<QQuickWindow*>(root);
     QVERIFY(window != nullptr);
-    auto* page = qobject_cast<QQuickItem*>(findControl(m_root, QStringLiteral("materialsPage")));
+    auto* page = qobject_cast<QQuickItem*>(findControl(root, QStringLiteral("materialsPage")));
     QVERIFY(page != nullptr);
     QTRY_VERIFY(page->isVisible() && page->width() > 0 && page->height() > 0);
     QTRY_VERIFY(page->property("ready").toBool());
@@ -270,16 +285,17 @@ void LauncherSmoke::testMaterialImagePreparationAndDrop()
     QDropEvent drop(position, Qt::CopyAction, &mimeData, Qt::LeftButton, Qt::NoModifier);
     QCoreApplication::sendEvent(window, &drop);
     QVERIFY(drop.isAccepted());
-    QObject* editor = findControl(m_root, QStringLiteral("materialEditorDialog"));
+    QObject* editor = findControl(root, QStringLiteral("materialEditorDialog"));
     QVERIFY(editor != nullptr);
     QTRY_VERIFY(editor->property("visible").toBool());
     QTRY_COMPARE(page->property("activeMaterialDraftCover").toString(), dataUrl);
-    QObject* preview = findControl(m_root, QStringLiteral("materialImagePreview"));
+    QObject* preview = findControl(root, QStringLiteral("materialImagePreview"));
     QVERIFY(preview != nullptr);
     QTRY_VERIFY(preview->property("visible").toBool());
     QVERIFY(QMetaObject::invokeMethod(editor, "close", Qt::DirectConnection));
-    QVERIFY(QMetaObject::invokeMethod(m_root, "navigateTo", Qt::DirectConnection,
+    QVERIFY(QMetaObject::invokeMethod(root, "navigateTo", Qt::DirectConnection,
                                      Q_ARG(QVariant, QStringLiteral("home"))));
+    backend.requestShutdown();
 }
 
 void LauncherSmoke::testShutdownFromFailedState()
@@ -353,7 +369,9 @@ void LauncherSmoke::testNativeLegacyLightThemeFallback()
     settingsFile.close();
 
     QList<QVariantMap> events;
-    NativeLauncherBackend backend(dataRoot.path());
+    const auto paths = cj::native::resolveLauncherPaths(
+        QCoreApplication::applicationDirPath(), dataRoot.path());
+    NativeLauncherBackend backend(paths, true);
     QVERIFY2(backend.ready(), qPrintable(backend.startupError()));
     QObject::connect(&backend, &LauncherBackend::eventReceived, &backend,
                      [&events](const QVariantMap& event) { events.append(event); });
@@ -365,7 +383,7 @@ void LauncherSmoke::testNativeLegacyLightThemeFallback()
              QStringLiteral("gold"));
     QCOMPARE(events.constLast().value(QStringLiteral("state")).toMap()
                  .value(QStringLiteral("appVersion")).toString(),
-             QStringLiteral("0.9.2"));
+             QStringLiteral(CJ_LAUNCHER_VERSION));
 
     events.clear();
     backend.execute(QStringLiteral("settings.setTheme"), {{QStringLiteral("theme"), QStringLiteral("light")}});
@@ -429,7 +447,9 @@ void LauncherSmoke::testNativeFixtureTailLogsAndRelease()
 
     QList<QVariantMap> events;
     bool shutdownComplete = false;
-    NativeLauncherBackend backend(dataRoot.path());
+    const auto paths = cj::native::resolveLauncherPaths(
+        QCoreApplication::applicationDirPath(), dataRoot.path());
+    NativeLauncherBackend backend(paths, true);
     QVERIFY2(backend.ready(), qPrintable(backend.startupError()));
     QObject::connect(&backend, &LauncherBackend::eventReceived, &backend,
                      [&events](const QVariantMap& event) { events.append(event); });

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(ChuangJieLauncherNative VERSION 0.1.0 LANGUAGES CXX)
+project(ChuangJieLauncherNative VERSION 0.9.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,25 +11,52 @@ find_package(Qt6 6.12.1 REQUIRED COMPONENTS Core Network)
 set(CJ_NATIVE_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
 set(CJ_NATIVE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
+set(CJ_NATIVE_SAVED_BUILD_TESTING "${BUILD_TESTING}")
+set(BUILD_TESTING OFF)
+add_subdirectory(
+    "${CMAKE_CURRENT_SOURCE_DIR}/core_services"
+    "${CMAKE_CURRENT_BINARY_DIR}/core-services"
+)
+add_subdirectory(business/route "${CMAKE_CURRENT_BINARY_DIR}/business-route")
+set(BUILD_TESTING "${CJ_NATIVE_SAVED_BUILD_TESTING}")
+unset(CJ_NATIVE_SAVED_BUILD_TESTING)
+
 add_library(ChuangJie.Launcher.Native SHARED
     "${CJ_NATIVE_INCLUDE_DIR}/chuangjie_launcher_native.h"
+    "${CJ_NATIVE_INCLUDE_DIR}/cj/native/launcher_paths.hpp"
+    "${CJ_NATIVE_INCLUDE_DIR}/cj/native/business_route.hpp"
+    "${CJ_NATIVE_SOURCE_DIR}/launcher_dispatcher.hpp"
+    "${CJ_NATIVE_SOURCE_DIR}/launcher_dispatcher.cpp"
+    "${CJ_NATIVE_SOURCE_DIR}/component_catalog.hpp"
+    "${CJ_NATIVE_SOURCE_DIR}/component_catalog.cpp"
+    "${CJ_NATIVE_SOURCE_DIR}/attention_catalog.hpp"
+    "${CJ_NATIVE_SOURCE_DIR}/attention_catalog.cpp"
+    "${CJ_NATIVE_SOURCE_DIR}/mirror_tests.hpp"
+    "${CJ_NATIVE_SOURCE_DIR}/mirror_tests.cpp"
+    "${CJ_NATIVE_SOURCE_DIR}/desktop_dispatch.hpp"
+    "${CJ_NATIVE_SOURCE_DIR}/desktop_dispatch.cpp"
     "${CJ_NATIVE_SOURCE_DIR}/launcher_native.cpp"
-    "${CJ_NATIVE_SOURCE_DIR}/launch_service.cpp"
-    "${CJ_NATIVE_SOURCE_DIR}/launch_service.h"
-    "${CJ_NATIVE_SOURCE_DIR}/process_runner.cpp"
-    "${CJ_NATIVE_SOURCE_DIR}/process_runner.h"
-    "${CJ_NATIVE_SOURCE_DIR}/network_transport.cpp"
-    "${CJ_NATIVE_SOURCE_DIR}/network_transport.hpp"
 )
 
 if(EXISTS "${CJ_NATIVE_SOURCE_DIR}/config_schema.cpp"
    AND EXISTS "${CJ_NATIVE_SOURCE_DIR}/config_schema.hpp")
-    target_sources(ChuangJie.Launcher.Native PRIVATE "${CJ_NATIVE_SOURCE_DIR}/config_schema.cpp")
     target_compile_definitions(ChuangJie.Launcher.Native PRIVATE CJ_NATIVE_HAS_CONFIG_SCHEMA)
 endif()
 
 target_compile_definitions(ChuangJie.Launcher.Native PRIVATE CHUANGJIE_LAUNCHER_NATIVE_BUILD)
-target_link_libraries(ChuangJie.Launcher.Native PRIVATE Qt6::Core Qt6::Network)
+target_link_libraries(ChuangJie.Launcher.Native PRIVATE
+    Qt6::Core
+    Qt6::Network
+    cj_core_platform
+    cj_core_network
+    cj_core_repositories
+    cj_core_packages
+    cj_core_environment
+    cj_core_launch
+    cj_core_composition
+    cj_core_bootstrap
+    cj::business::route
+)
 if(WIN32)
     target_link_libraries(ChuangJie.Launcher.Native PRIVATE Winhttp Iphlpapi Ws2_32)
 endif()
@@ -108,4 +135,11 @@ install(TARGETS ChuangJie.Launcher.Native
 )
 install(FILES "${CJ_NATIVE_INCLUDE_DIR}/chuangjie_launcher_native.h"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+)
+install(FILES "${CJ_NATIVE_INCLUDE_DIR}/cj/native/business_route.hpp"
+              "${CJ_NATIVE_INCLUDE_DIR}/cj/native/desktop_commands.hpp"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/cj/native"
+)
+install(FILES "${CJ_NATIVE_INCLUDE_DIR}/cj/native/launcher_paths.hpp"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/cj/native"
 )

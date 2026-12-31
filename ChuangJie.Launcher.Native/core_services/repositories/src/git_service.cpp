@@ -203,7 +203,8 @@ ProcessResult GitService::run(const GitContext& context, const QStringList& argu
     }
     ProcessCommand command;
     command.executable = context.gitPath.isEmpty() ? QStringLiteral("git") : context.gitPath;
-    command.arguments = arguments;
+    command.arguments = QStringList{QStringLiteral("-c"), QStringLiteral("core.longpaths=true")};
+    command.arguments.append(arguments);
     command.workingDirectory = context.repositoryPath;
     command.operationId = hooks_.operationId;
     if (!context.proxyAddress.isEmpty()) {

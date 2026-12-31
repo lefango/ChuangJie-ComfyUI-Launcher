@@ -1,19 +1,16 @@
 #include "cj/business/media/media_library.hpp"
 
 #include <QDateTime>
-#include <QDeadlineTimer>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonParseError>
-#include <QLockFile>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
-#include <QThread>
 #include <QUrl>
 #include <QUuid>
 #include <QCryptographicHash>
@@ -22,12 +19,7 @@
 #include <cmath>
 #include <utility>
 
-#ifdef Q_OS_WIN
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
+#include "../../common/library_lock.hpp"
 
 namespace cj::media {
 namespace {
@@ -37,47 +29,6 @@ constexpr qint64 MaxTotalLocalImportBytes = 2LL * 1024 * 1024 * 1024;
 constexpr qint64 MaxLocalFileBytes = 1024LL * 1024 * 1024;
 constexpr int MaxCategoryNameLength = 80;
 constexpr int MaxMaterialNameLength = 120;
-
-#ifdef Q_OS_WIN
-class LibraryLock final {
-public:
-    explicit LibraryLock(const QString& path) : path_(QDir::toNativeSeparators(path)) {}
-    LibraryLock(const LibraryLock&) = delete;
-    LibraryLock& operator=(const LibraryLock&) = delete;
-
-    ~LibraryLock()
-    {
-        if (handle_ != INVALID_HANDLE_VALUE)
-            CloseHandle(handle_);
-    }
-
-    bool tryLock(int timeout)
-    {
-        // Match the WPF host's FileStream(OpenOrCreate, ReadWrite, FileShare.None).
-        const QDeadlineTimer deadline(timeout);
-        do {
-            handle_ = CreateFileW(reinterpret_cast<LPCWSTR>(path_.utf16()),
-                GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-            if (handle_ != INVALID_HANDLE_VALUE) {
-                BY_HANDLE_FILE_INFORMATION info{};
-                return GetFileInformationByHandle(handle_, &info)
-                    && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
-            }
-            if (GetLastError() != ERROR_SHARING_VIOLATION)
-                return false;
-            QThread::msleep(25);
-        } while (!deadline.hasExpired());
-        return false;
-    }
-
-private:
-    QString path_;
-    HANDLE handle_ = INVALID_HANDLE_VALUE;
-};
-#else
-using LibraryLock = QLockFile;
-#endif
 
 QMutex& processMutex()
 {
@@ -453,6 +404,13 @@ MediaLibrary::MediaLibrary(const QString& installationRoot)
     }
     installationRoot_ = root;
     rootPath_ = normalizedPath(QDir(root).filePath(QStringLiteral("materials/image_library")));
+    QDir().mkpath(rootPath_);
+}
+
+MediaLibrary::MediaLibrary(const QString& installationRoot, const QString& libraryRoot)
+    : installationRoot_(normalizedPath(installationRoot)),
+      rootPath_(normalizedPath(libraryRoot))
+{
     QDir().mkpath(rootPath_);
 }
 

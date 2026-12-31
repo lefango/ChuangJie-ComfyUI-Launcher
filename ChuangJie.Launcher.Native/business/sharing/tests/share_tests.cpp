@@ -364,6 +364,13 @@ void testHttpAndService(const QString& root, const QString& staticDirectory)
     options.libraryRoot = QDir(root).filePath(QStringLiteral("materials/image_library"));
     options.logDirectory = QDir(root).filePath(QStringLiteral("logs/shares"));
     options.staticDirectory = staticDirectory;
+#ifdef Q_OS_WIN
+    const auto onDisk = ShareLibraryPort::fromLibraryRoot(options.libraryRoot);
+    // Both the Windows media service and older installs leave this file after closing its handle.
+    writeFile(QDir(options.libraryRoot).filePath(QStringLiteral(".library.lock")), {});
+    ShareLibrary persisted;
+    require(onDisk.load(&persisted).ok(), QStringLiteral("closed media lock blocked sharing"));
+#endif
     options.library = ShareLibraryPort{
         [library = sampleLibrary(options.libraryRoot)](ShareLibrary* out) {
             *out = library;

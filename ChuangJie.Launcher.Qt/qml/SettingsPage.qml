@@ -72,8 +72,7 @@ Item {
     }
 
     function sampleFor(channelId, sourceKey) {
-        const entries = samples[channelId]
-        if (!Array.isArray(entries)) return null
+        const entries = launcherState.asList(samples[channelId])
         for (let index = 0; index < entries.length; ++index) {
             if (String(entries[index].key || "") === sourceKey) return entries[index]
         }
@@ -147,8 +146,8 @@ Item {
 
     function testMirrors(ids) {
         if (testingIds.length > 0 || adapter.taskBusy) return
-        if (!Array.isArray(ids) || ids.length === 0) return
-        const pending = ids.slice()
+        const pending = launcherState.asList(ids)
+        if (pending.length === 0) return
         testingIds = pending
         mirrorMessage = ""
         if (!adapter.sendCommand("mirrors.test", { "ids": pending })) {
@@ -214,8 +213,18 @@ Item {
                     next[String(entry.id)] = page.launcherState.asList(entry.values)
             }
             page.samples = next
-            page.mirrorMessage = "测速完成"
+            if (event.done === true) page.testingIds = []
+            page.mirrorMessage = String(event.message || "测速完成")
         }
+    }
+
+    CjConfirmDialog {
+        id: confirmUpdate
+        theme: page.theme
+        title: "安装启动器 " + String(page.launcherUpdate.version || "")
+        message: "下载校验通过后，启动器将退出并安装新版本。安装完成后会重新打开启动器。"
+        confirmText: "下载并安装"
+        onConfirmed: page.adapter.sendCommand("launcher.checkUpdate", { "action": "install" })
     }
 
     Rectangle {
@@ -349,7 +358,6 @@ Item {
                                     Text {
                                         Layout.fillWidth: true
                                         text: "当前版本 " + String(page.adapter.snapshot.appVersion || "C++23")
-                                              + " · 每次启动自动检查并安装最新版"
                                         color: page.theme.textMuted
                                         font.family: "Segoe UI"
                                         font.pixelSize: 12
@@ -369,9 +377,34 @@ Item {
                                 CjButton {
                                     objectName: "checkUpdateButton"
                                     theme: page.theme
-                                    text: page.launcherUpdate.busy ? "正在更新…" : "检查新版本"
-                                    enabled: !page.launcherUpdate.busy
+                                    text: "检查新版本"
+                                    visible: !page.launcherUpdate.busy && !page.launcherUpdate.available
                                     onClicked: page.adapter.sendCommand("launcher.checkUpdate")
+                                }
+                                CjButton {
+                                    objectName: "updateReleasePageButton"
+                                    theme: page.theme
+                                    text: "发布说明"
+                                    visible: page.launcherUpdate.available === true && !page.launcherUpdate.busy
+                                    onClicked: page.adapter.sendCommand("launcher.checkUpdate", { "action": "releasePage" })
+                                }
+                                CjButton {
+                                    objectName: "installUpdateButton"
+                                    theme: page.theme
+                                    tone: "primary"
+                                    text: "下载并安装"
+                                    visible: page.launcherUpdate.canInstall === true && !page.launcherUpdate.busy
+                                    enabled: !page.adapter.taskBusy && !page.launcherState.running
+                                             && page.launcherState.launchState !== "Starting"
+                                             && page.launcherState.launchState !== "Stopping"
+                                    onClicked: confirmUpdate.open()
+                                }
+                                CjButton {
+                                    objectName: "cancelUpdateButton"
+                                    theme: page.theme
+                                    text: "取消更新"
+                                    visible: page.launcherUpdate.canCancel === true
+                                    onClicked: page.adapter.sendCommand("launcher.checkUpdate", { "action": "cancel" })
                                 }
                             }
                         }

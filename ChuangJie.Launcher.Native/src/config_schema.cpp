@@ -1,11 +1,14 @@
 #include "config_schema.hpp"
 
 #include <QDir>
+#include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
+#include <QLockFile>
 #include <QSaveFile>
 #include <QUuid>
 
@@ -275,11 +278,153 @@ QByteArray withoutBom(const QByteArray& bytes)
     return bytes;
 }
 
+QString revisionForBytes(const QByteArray& bytes)
+{
+    return QString::fromLatin1(
+        QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+}
+
+QString readRawRevision(const QString& path)
+{
+    QFile file(path);
+    if (!file.exists() || !file.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    const QByteArray bytes = file.readAll();
+    return file.error() == QFileDevice::NoError ? revisionForBytes(bytes) : QString{};
+}
+
 bool writeAtomic(QSaveFile& file, const QByteArray& bytes)
 {
     file.setDirectWriteFallback(false);
     if (!file.open(QIODevice::WriteOnly)) return false;
     return file.write(bytes) == bytes.size() && file.flush();
+}
+
+QJsonObject readRawObject(const QString& path)
+{
+    QFile file(path);
+    if (!file.exists() || !file.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    const QByteArray bytes = file.readAll();
+    if (file.error() != QFileDevice::NoError) {
+        return {};
+    }
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(withoutBom(bytes), &parseError);
+    return parseError.error == QJsonParseError::NoError && document.isObject()
+        ? document.object()
+        : QJsonObject{};
+}
+
+QString caseInsensitiveKey(const QJsonObject& object, const QString& wanted)
+{
+    for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+        if (it.key().compare(wanted, Qt::CaseInsensitive) == 0) {
+            return it.key();
+        }
+    }
+    return {};
+}
+
+QJsonObject mergeProfileObject(const QJsonObject& existing, const QJsonObject& candidate)
+{
+    QJsonObject merged = existing;
+    for (auto it = candidate.constBegin(); it != candidate.constEnd(); ++it) {
+        if (it.key().compare(QStringLiteral("Launch"), Qt::CaseInsensitive) == 0
+            && it.value().isObject()) {
+            const QString existingLaunchKey = caseInsensitiveKey(existing, QStringLiteral("Launch"));
+            QJsonObject launch = existingLaunchKey.isEmpty()
+                ? QJsonObject{}
+                : existing.value(existingLaunchKey).toObject();
+            const QJsonObject candidateLaunch = it.value().toObject();
+            for (auto launchIt = candidateLaunch.constBegin();
+                 launchIt != candidateLaunch.constEnd(); ++launchIt) {
+                const QString oldKey = caseInsensitiveKey(launch, launchIt.key());
+                if (!oldKey.isEmpty()) {
+                    launch.remove(oldKey);
+                }
+                launch.insert(launchIt.key(), launchIt.value());
+            }
+            const QString mergedLaunchKey = caseInsensitiveKey(merged, QStringLiteral("Launch"));
+            if (!mergedLaunchKey.isEmpty()) {
+                merged.remove(mergedLaunchKey);
+            }
+            merged.insert(QStringLiteral("Launch"), launch);
+            continue;
+        }
+        const QString oldKey = caseInsensitiveKey(merged, it.key());
+        if (!oldKey.isEmpty()) {
+            merged.remove(oldKey);
+        }
+        merged.insert(it.key(), it.value());
+    }
+    return merged;
+}
+
+QJsonObject mergeSettingsForSave(const QJsonObject& existingRaw, const QJsonObject& candidate)
+{
+    QJsonObject merged = existingRaw.isEmpty() ? candidate : existingRaw;
+
+    // AI settings are owned by AiSettingsStore. Re-reading the file under the
+    // shared lock prevents a stale UI snapshot from deleting newer AI fields.
+    for (const QString& preserved : {QStringLiteral("Ai"), QStringLiteral("LocalAi")}) {
+        const QString existingKey = caseInsensitiveKey(existingRaw, preserved);
+        const QString candidateKey = caseInsensitiveKey(candidate, preserved);
+        if (!existingKey.isEmpty()) {
+            if (!candidateKey.isEmpty()) {
+                merged.remove(candidateKey);
+            }
+            merged.insert(existingKey, existingRaw.value(existingKey));
+        } else if (!candidateKey.isEmpty()) {
+            merged.insert(preserved, candidate.value(candidateKey));
+        }
+    }
+
+    for (auto it = candidate.constBegin(); it != candidate.constEnd(); ++it) {
+        if (it.key().compare(QStringLiteral("Ai"), Qt::CaseInsensitive) == 0
+            || it.key().compare(QStringLiteral("LocalAi"), Qt::CaseInsensitive) == 0) {
+            continue;
+        }
+        if (it.key().compare(QStringLiteral("Profiles"), Qt::CaseInsensitive) == 0
+            && it.value().isArray()) {
+            QHash<QString, QJsonObject> existingProfiles;
+            const QString existingProfilesKey =
+                caseInsensitiveKey(existingRaw, QStringLiteral("Profiles"));
+            if (!existingProfilesKey.isEmpty()) {
+                for (const QJsonValue& value :
+                     existingRaw.value(existingProfilesKey).toArray()) {
+                    const QJsonObject profile = value.toObject();
+                    const QString id = caseInsensitiveKey(profile, QStringLiteral("Id"));
+                    if (!id.isEmpty() && !profile.value(id).toString().isEmpty()) {
+                        existingProfiles.insert(profile.value(id).toString(), profile);
+                    }
+                }
+            }
+            QJsonArray profiles;
+            for (const QJsonValue& value : it.value().toArray()) {
+                const QJsonObject profile = value.toObject();
+                const QString id = caseInsensitiveKey(profile, QStringLiteral("Id"));
+                const QString profileId = id.isEmpty() ? QString{} : profile.value(id).toString();
+                profiles.append(existingProfiles.contains(profileId)
+                    ? mergeProfileObject(existingProfiles.value(profileId), profile)
+                    : profile);
+            }
+            const QString oldKey = caseInsensitiveKey(merged, it.key());
+            if (!oldKey.isEmpty()) {
+                merged.remove(oldKey);
+            }
+            merged.insert(it.key(), profiles);
+            continue;
+        }
+        const QString oldKey = caseInsensitiveKey(merged, it.key());
+        if (!oldKey.isEmpty()) {
+            merged.remove(oldKey);
+        }
+        merged.insert(it.key(), it.value());
+    }
+    return merged;
 }
 
 } // namespace
@@ -290,7 +435,8 @@ QJsonObject load(const QString& path)
     if (!info.isAbsolute()) return error(QStringLiteral("invalid_path"), QStringLiteral("path must be absolute"));
     if (!info.exists()) {
         return {{QStringLiteral("ok"), true}, {QStringLiteral("exists"), false},
-                {QStringLiteral("settings"), settingsDefaults()}};
+                {QStringLiteral("settings"), settingsDefaults()},
+                {QStringLiteral("revision"), QString{}}};
     }
     if (!info.isFile()) return error(QStringLiteral("io_error"), QStringLiteral("configuration target is not a file"));
     QFile file(path);
@@ -306,10 +452,20 @@ QJsonObject load(const QString& path)
     if (!normalizeSettings(document.object(), &settings)) {
         return error(QStringLiteral("invalid_config"), QStringLiteral("configuration fields do not match schema version 1"));
     }
-    return {{QStringLiteral("ok"), true}, {QStringLiteral("exists"), true}, {QStringLiteral("settings"), settings}};
+    return {{QStringLiteral("ok"), true}, {QStringLiteral("exists"), true},
+            {QStringLiteral("settings"), settings},
+            {QStringLiteral("revision"), revisionForBytes(bytes)}};
 }
 
 QJsonObject save(const QString& path, const QJsonObject& input)
+{
+    return save(path, input, {});
+}
+
+QJsonObject save(
+    const QString& path,
+    const QJsonObject& input,
+    const QString& expectedRevision)
 {
     const QFileInfo info(path);
     if (!info.isAbsolute()) return error(QStringLiteral("invalid_path"), QStringLiteral("path must be absolute"));
@@ -320,8 +476,24 @@ QJsonObject save(const QString& path, const QJsonObject& input)
     if (!QDir().mkpath(info.absolutePath())) {
         return error(QStringLiteral("io_error"), QStringLiteral("unable to create configuration directory"));
     }
+    QLockFile lock(path + QStringLiteral(".lock"));
+    lock.setStaleLockTime(30000);
+    if (!lock.tryLock(5000)) {
+        return error(QStringLiteral("busy"), QStringLiteral("configuration is currently being saved"));
+    }
+    const QJsonObject existingRaw = readRawObject(path);
+    const QString currentRevision = readRawRevision(path);
+    if (!expectedRevision.isNull() && currentRevision != expectedRevision) {
+        QJsonObject conflict = error(
+            QStringLiteral("settings_conflict"),
+            QStringLiteral("settings changed while this snapshot was being edited"));
+        conflict.insert(QStringLiteral("revision"), currentRevision);
+        conflict.insert(QStringLiteral("settings"), existingRaw);
+        return conflict;
+    }
+    const QJsonObject merged = mergeSettingsForSave(existingRaw, normalized);
     QSaveFile replacement(path);
-    const QByteArray content = QJsonDocument(normalized).toJson(QJsonDocument::Indented);
+    const QByteArray content = QJsonDocument(merged).toJson(QJsonDocument::Indented);
     if (!writeAtomic(replacement, content)) {
         replacement.cancelWriting();
         return error(QStringLiteral("io_error"), QStringLiteral("unable to write configuration"));
@@ -354,7 +526,9 @@ QJsonObject save(const QString& path, const QJsonObject& input)
         }
     }
     if (!replacement.commit()) return error(QStringLiteral("commit_failed"), QStringLiteral("unable to replace configuration"));
-    return {{QStringLiteral("ok"), true}};
+    const QByteArray savedBytes = QJsonDocument(merged).toJson(QJsonDocument::Indented);
+    return {{QStringLiteral("ok"), true},
+            {QStringLiteral("revision"), revisionForBytes(savedBytes)}};
 }
 
 } // namespace cj::config

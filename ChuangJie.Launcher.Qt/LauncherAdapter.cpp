@@ -203,13 +203,14 @@ bool LauncherAdapter::sendCommand(const QString& command, const QVariantMap& pay
     QString error;
     QVariantMap parsedPayload;
     if (!LauncherProtocol::parseEnvelope(QJsonDocument(envelope).toJson(QJsonDocument::Compact), parsedCommand, parsedPayload, error)) {
-        showToast(error, true, QStringLiteral("invalid_payload"));
+        showToast(error, true, QStringLiteral("invalid_payload"),
+                  payload.value(QStringLiteral("requestId")).toString());
         return false;
     }
     const QVariant profileValue = payload.value(QStringLiteral("profileId"));
     if (payload.contains(QStringLiteral("profileId")) && !profileValue.isNull()
         && profileValue.toString() != m_currentProfileId) {
-        showToast(QStringLiteral("当前环境已切换，请刷新页面后重试。"), true, QStringLiteral("identity_mismatch"));
+        showToast(QStringLiteral("当前环境已切换，请刷新页面后重试。"), true, QStringLiteral("identity_mismatch"), payload.value(QStringLiteral("requestId")).toString());
         return false;
     }
     if (command == QStringLiteral("window.close")) {
@@ -222,11 +223,11 @@ bool LauncherAdapter::sendCommand(const QString& command, const QVariantMap& pay
         return true;
     }
     if (m_environmentSwitching && command != QStringLiteral("environment.select")) {
-        showToast(QStringLiteral("正在切换环境，请稍候再操作。"), true, QStringLiteral("environment_switching"));
+        showToast(QStringLiteral("正在切换环境，请稍候再操作。"), true, QStringLiteral("environment_switching"), payload.value(QStringLiteral("requestId")).toString());
         return false;
     }
     if (command == QStringLiteral("models.move") || command == QStringLiteral("tela.importAsset")) {
-        showToast(QStringLiteral("此操作需要通过本地文件通道提交。"), true, QStringLiteral("file_channel_required"));
+        showToast(QStringLiteral("此操作需要通过本地文件通道提交。"), true, QStringLiteral("file_channel_required"), payload.value(QStringLiteral("requestId")).toString());
         return false;
     }
     if (!validateCommandPayload(command, payload)) return false;
@@ -234,6 +235,22 @@ bool LauncherAdapter::sendCommand(const QString& command, const QVariantMap& pay
     if (command == QStringLiteral("console.save") && payload.contains(QStringLiteral("destination"))) {
         const QString field = QStringLiteral("destination");
         effectivePayload.insert(field, localFileUrl(payload.value(field)).toString(QUrl::FullyEncoded));
+    }
+    if (command == QStringLiteral("environment.exportSnapshot")) {
+        for (const QString& field : {QStringLiteral("destination"), QStringLiteral("snapshotPath")}) {
+            if (payload.contains(field) && !payload.value(field).isNull()) {
+                effectivePayload.insert(field,
+                    QDir::cleanPath(localFileUrl(payload.value(field)).toLocalFile()));
+            }
+        }
+    }
+    if (command == QStringLiteral("packages.installWheel")) {
+        for (const QString& field : {QStringLiteral("path"), QStringLiteral("wheelPath")}) {
+            if (payload.contains(field) && !payload.value(field).isNull()) {
+                effectivePayload.insert(field,
+                    QDir::cleanPath(localFileUrl(payload.value(field)).toLocalFile()));
+            }
+        }
     }
     if (command == QStringLiteral("settings.setTheme"))
         effectivePayload.insert(QStringLiteral("theme"), canonicalTheme(stringValue(payload, QStringLiteral("theme"))));
@@ -272,7 +289,7 @@ bool LauncherAdapter::submitFiles(const QString& command, const QVariantMap& pay
         return false;
     }
     if (payload.contains(QStringLiteral("profileId")) && payload.value(QStringLiteral("profileId")).toString() != m_currentProfileId) {
-        showToast(QStringLiteral("当前环境已切换，请刷新页面后重试。"), true, QStringLiteral("identity_mismatch"));
+        showToast(QStringLiteral("当前环境已切换，请刷新页面后重试。"), true, QStringLiteral("identity_mismatch"), payload.value(QStringLiteral("requestId")).toString());
         return false;
     }
     if (command == QStringLiteral("models.move")
@@ -281,7 +298,7 @@ bool LauncherAdapter::submitFiles(const QString& command, const QVariantMap& pay
         return false;
     }
     if (m_environmentSwitching) {
-        showToast(QStringLiteral("正在切换环境，请稍候再操作。"), true, QStringLiteral("environment_switching"));
+        showToast(QStringLiteral("正在切换环境，请稍候再操作。"), true, QStringLiteral("environment_switching"), payload.value(QStringLiteral("requestId")).toString());
         return false;
     }
     if (!validateFileCommandPayload(command, payload)) return false;
@@ -347,6 +364,27 @@ void LauncherAdapter::replayEvent(const QVariantMap& event)
         }
         emit snapshotChanged();
         emit eventReceived(event);
+    } else if (type == QStringLiteral("environmentCreated")) {
+        m_environmentSwitching = false;
+        m_snapshot.insert(QStringLiteral("switchingEnvironment"), false);
+        if (event.value(QStringLiteral("ok")).toBool()) {
+            const QString profileId = stringValue(event, QStringLiteral("profileId"));
+            if (!profileId.isEmpty() && profileId != m_currentProfileId) {
+                m_currentProfileId = profileId;
+                emit currentProfileIdChanged();
+            }
+            const QVariant profileValue = event.value(QStringLiteral("profile"));
+            if (profileValue.metaType().id() == QMetaType::QVariantMap) {
+                const QVariantMap profile = profileValue.toMap();
+                const QString name = stringValue(profile, QStringLiteral("name"));
+                if (!name.isEmpty() && name != m_environmentName) {
+                    m_environmentName = name;
+                    emit environmentNameChanged();
+                }
+            }
+            emit snapshotChanged();
+        }
+        emit eventReceived(event);
     } else if (type == QStringLiteral("settingSaved")) {
         if (!stringValue(event, QStringLiteral("editId")).isEmpty()) emit eventReceived(event);
     } else if (type == QStringLiteral("settingRejected")) {
@@ -389,6 +427,65 @@ void LauncherAdapter::replayEvent(const QVariantMap& event)
         QStringList lines = stringListValue(event.value(QStringLiteral("logs")));
         m_logs.replace(lines);
         m_snapshot.insert(QStringLiteral("logs"), QVariant::fromValue(m_logs.lines()));
+        emit snapshotChanged();
+        emit eventReceived(event);
+    } else if (type == QStringLiteral("launcherUpdate")) {
+        m_snapshot.insert(QStringLiteral("launcherUpdate"), event);
+        emit snapshotChanged();
+        emit eventReceived(event);
+    } else if (type == QStringLiteral("extensions")) {
+        if (event.contains(QStringLiteral("extensions"))) {
+            m_snapshot.insert(QStringLiteral("extensions"),
+                              event.value(QStringLiteral("extensions")));
+            emit snapshotChanged();
+        }
+        emit eventReceived(event);
+    } else if (type == QStringLiteral("components")) {
+        const QString component = stringValue(event, QStringLiteral("component"));
+        if (!component.isEmpty()) {
+            QVariantMap pages = m_snapshot.value(QStringLiteral("componentPages")).toMap();
+            pages.insert(component, event);
+            m_snapshot.insert(QStringLiteral("componentPages"), pages);
+            emit snapshotChanged();
+        }
+        emit eventReceived(event);
+    } else if (type == QStringLiteral("versions") || type == QStringLiteral("kernelVersions")) {
+        if (event.contains(QStringLiteral("items"))) {
+            m_snapshot.insert(QStringLiteral("versions"), event.value(QStringLiteral("items")));
+            emit snapshotChanged();
+        }
+        emit eventReceived(event);
+    } else if (type == QStringLiteral("plugins")) {
+        if (event.contains(QStringLiteral("plugins"))) {
+            m_snapshot.insert(QStringLiteral("plugins"), event.value(QStringLiteral("plugins")));
+            emit snapshotChanged();
+        }
+        emit eventReceived(event);
+    } else if (type == QStringLiteral("packages")) {
+        if (event.contains(QStringLiteral("packages"))) {
+            m_snapshot.insert(QStringLiteral("packages"), event.value(QStringLiteral("packages")));
+            emit snapshotChanged();
+        }
+        emit eventReceived(event);
+    } else if (type == QStringLiteral("diagnostics")) {
+        if (event.contains(QStringLiteral("items"))) {
+            m_snapshot.insert(QStringLiteral("diagnostics"), event.value(QStringLiteral("items")));
+            emit snapshotChanged();
+        }
+        emit eventReceived(event);
+    } else if (type == QStringLiteral("attention")) {
+        m_snapshot.insert(QStringLiteral("attention"), event);
+        emit snapshotChanged();
+        emit eventReceived(event);
+    } else if (type == QStringLiteral("environmentSnapshot")) {
+        m_snapshot.insert(QStringLiteral("environmentSnapshot"), event);
+        emit snapshotChanged();
+        emit eventReceived(event);
+    } else if (type == QStringLiteral("mirrorResults") || type == QStringLiteral("mirrorDone")) {
+        const QVariant samples = event.contains(QStringLiteral("samples"))
+            ? event.value(QStringLiteral("samples"))
+            : event.value(QStringLiteral("results"));
+        m_snapshot.insert(QStringLiteral("mirrorSamples"), samples);
         emit snapshotChanged();
         emit eventReceived(event);
     } else if (type == QStringLiteral("toast")) {
@@ -509,19 +606,22 @@ void LauncherAdapter::applyRuntimeState(const QVariantMap& state)
     m_snapshot.insert(QStringLiteral("taskBusy"), m_taskBusy);
     m_snapshot.insert(QStringLiteral("comfyAddress"), m_comfyAddress.isEmpty() ? QVariant{} : QVariant(m_comfyAddress));
 }
-void LauncherAdapter::showToast(const QString& message, bool isError, const QString& code)
+void LauncherAdapter::showToast(const QString& message, bool isError, const QString& code,
+                                const QString& requestId)
 {
     QVariantMap event{{QStringLiteral("type"), QStringLiteral("toast")},
                       {QStringLiteral("severity"), isError ? QStringLiteral("error") : QStringLiteral("info")},
                       {QStringLiteral("message"), message}};
     if (!code.isEmpty()) event.insert(QStringLiteral("code"), code);
+    if (!requestId.isEmpty()) event.insert(QStringLiteral("requestId"), requestId);
     replayEvent(event);
 }
 
 bool LauncherAdapter::validateCommandPayload(const QString& command, const QVariantMap& payload)
 {
-    const auto reject = [this](const QString& message) {
-        showToast(message, true, QStringLiteral("invalid_payload"));
+    const auto reject = [this, &payload](const QString& message) {
+        showToast(message, true, QStringLiteral("invalid_payload"),
+                  payload.value(QStringLiteral("requestId")).toString());
         return false;
     };
     const auto stringField = [&](const QString& name, int maximum = 512, bool required = false) {
@@ -614,21 +714,44 @@ bool LauncherAdapter::validateCommandPayload(const QString& command, const QVari
         return reject(QStringLiteral("设置范围无效。"));
     }
     if (command == QStringLiteral("mirrors.save")) {
-        static const QStringList channels = {
-            QStringLiteral("git"), QStringLiteral("files"), QStringLiteral("plugins"),
-            QStringLiteral("launcher"), QStringLiteral("kernel"), QStringLiteral("torch"),
-            QStringLiteral("cuda"), QStringLiteral("models"), QStringLiteral("python"),
-            QStringLiteral("pip")};
+        static const QHash<QString, QStringList> choices = {
+            {QStringLiteral("git"), {QStringLiteral("auto"), QStringLiteral("official"),
+                                     QStringLiteral("proxy"), QStringLiteral("fast")}},
+            {QStringLiteral("files"), {QStringLiteral("auto"), QStringLiteral("official"),
+                                       QStringLiteral("proxy"), QStringLiteral("fast")}},
+            {QStringLiteral("plugins"), {QStringLiteral("auto"), QStringLiteral("official"),
+                                         QStringLiteral("proxy"), QStringLiteral("fast")}},
+            {QStringLiteral("launcher"), {QStringLiteral("auto"), QStringLiteral("official"),
+                                          QStringLiteral("proxy"), QStringLiteral("fast")}},
+            {QStringLiteral("kernel"), {QStringLiteral("auto"), QStringLiteral("official"),
+                                        QStringLiteral("proxy"), QStringLiteral("fast"),
+                                        QStringLiteral("jihulab")}},
+            {QStringLiteral("torch"), {QStringLiteral("auto"), QStringLiteral("official"),
+                                       QStringLiteral("nju"), QStringLiteral("ali")}},
+            {QStringLiteral("cuda"), {QStringLiteral("auto"), QStringLiteral("official"),
+                                      QStringLiteral("nju"), QStringLiteral("ali")}},
+            {QStringLiteral("models"), {QStringLiteral("auto"), QStringLiteral("official"),
+                                        QStringLiteral("hf")}},
+            {QStringLiteral("python"), {QStringLiteral("auto"), QStringLiteral("official"),
+                                        QStringLiteral("huawei"), QStringLiteral("npm")}},
+            {QStringLiteral("pip"), {QStringLiteral("auto"), QStringLiteral("official"),
+                                     QStringLiteral("tsinghua"), QStringLiteral("ali"),
+                                     QStringLiteral("ustc"), QStringLiteral("huawei"),
+                                     QStringLiteral("tencent")}},
+        };
         const QString id = stringValue(payload, QStringLiteral("id"));
         const QString choice = stringValue(payload, QStringLiteral("choice"));
-        if (!channels.contains(id) || choice.isEmpty() || choice.size() > 512)
+        if (!choices.contains(id) || choice.isEmpty() || choice.size() > 512)
             return reject(QStringLiteral("镜像通道或选项无效。"));
-        if (choice.startsWith(QStringLiteral("https://")) && !validMirrorAddress(choice))
-            return reject(QStringLiteral("自定义镜像必须是有效 HTTPS 地址。"));
+        if (!choices.value(id).contains(choice)) {
+            if (!validMirrorAddress(choice))
+                return reject(QStringLiteral("自定义镜像必须是有效 HTTPS 地址。"));
+        }
         return true;
     }
     if (command == QStringLiteral("mirrors.test")) {
-        if (!payload.contains(QStringLiteral("ids")) || payload.value(QStringLiteral("ids")).metaType().id() != QMetaType::QVariantList)
+        if (!payload.contains(QStringLiteral("ids"))) return true;
+        if (payload.value(QStringLiteral("ids")).metaType().id() != QMetaType::QVariantList)
             return reject(QStringLiteral("镜像测试请求格式无效。"));
         const QVariantList ids = payload.value(QStringLiteral("ids")).toList();
         if (ids.size() > 16) return reject(QStringLiteral("镜像测试通道过多。"));
@@ -664,6 +787,45 @@ bool LauncherAdapter::validateCommandPayload(const QString& command, const QVari
             && stringField(QStringLiteral("repository"), 4096)
             ? true : reject(QStringLiteral("新建环境参数无效。"));
     }
+    if (command == QStringLiteral("environment.exportSnapshot")) {
+        bool found = false;
+        for (const QString& field : {QStringLiteral("destination"), QStringLiteral("snapshotPath")}) {
+            if (!payload.contains(field) || payload.value(field).isNull()) continue;
+            found = true;
+            const QUrl url = localFileUrl(payload.value(field));
+            const QString path = url.toLocalFile();
+            const QFileInfo info(path);
+            if (!url.isValid() || !url.isLocalFile() || path.size() > 4096
+                || !url.host().isEmpty() || url.hasQuery() || url.hasFragment()
+                || !url.userInfo().isEmpty() || path.startsWith(QStringLiteral("//"))
+                || !info.isAbsolute() || info.isDir()
+                || info.suffix().compare(QStringLiteral("json"), Qt::CaseInsensitive) != 0
+                || info.fileName().contains(QLatin1Char(':'))
+                || !info.absoluteDir().exists()
+                || hasUnsupportedReparsePoint(path)) {
+                return reject(QStringLiteral("请选择本地 JSON 快照文件。"));
+            }
+        }
+        return found ? true : reject(QStringLiteral("请选择快照导出位置。"));
+    }
+    if (command == QStringLiteral("packages.installWheel")) {
+        const QVariant pathValue = payload.contains(QStringLiteral("wheelPath"))
+            ? payload.value(QStringLiteral("wheelPath"))
+            : payload.value(QStringLiteral("path"));
+        const QUrl url = localFileUrl(pathValue);
+        const QString path = url.toLocalFile();
+        const QFileInfo info(path);
+        if (!url.isValid() || !url.isLocalFile() || path.size() > 4096
+            || !url.host().isEmpty() || url.hasQuery() || url.hasFragment()
+            || !url.userInfo().isEmpty() || path.startsWith(QStringLiteral("//"))
+            || !info.isAbsolute() || !info.isFile()
+            || info.suffix().compare(QStringLiteral("whl"), Qt::CaseInsensitive) != 0
+            || info.fileName().contains(QLatin1Char(':'))
+            || hasUnsupportedReparsePoint(path)) {
+            return reject(QStringLiteral("请选择本地 .whl 安装包。"));
+        }
+        return true;
+    }
     if (command == QStringLiteral("settings.reset")) {
         return stringField(QStringLiteral("profileId"), 128, true)
             ? true : reject(QStringLiteral("环境标识无效。"));
@@ -692,7 +854,9 @@ bool LauncherAdapter::validateCommandPayload(const QString& command, const QVari
             QStringLiteral("lora"), QStringLiteral("category"), QStringLiteral("covers"),
             QStringLiteral("cover"), QStringLiteral("delete-empty-category"),
             QStringLiteral("delete-lora-file"), QStringLiteral("organize-preview"),
-            QStringLiteral("organize")};
+            QStringLiteral("organize"), QStringLiteral("previews"),
+            QStringLiteral("preset-read"), QStringLiteral("apply"), QStringLiteral("sync"),
+            QStringLiteral("preset"), QStringLiteral("relink"), QStringLiteral("delete")};
         if (!scopes.contains(scope) || !operations.contains(operation)
             || !stringField(QStringLiteral("requestId"), 128, true)
             || !stringField(QStringLiteral("environmentId"), 128, true))
@@ -716,6 +880,7 @@ bool LauncherAdapter::validateCommandPayload(const QString& command, const QVari
                 QStringLiteral("library"), QStringLiteral("category.save"),
                 QStringLiteral("category.delete"), QStringLiteral("material.save"),
                 QStringLiteral("material.delete"), QStringLiteral("import"),
+                QStringLiteral("search"), QStringLiteral("favorite"),
             };
             if (!operations.contains(stringValue(payload, QStringLiteral("operation"))))
                 return reject(QStringLiteral("素材库操作无效。"));
@@ -732,7 +897,8 @@ bool LauncherAdapter::validateCommandPayload(const QString& command, const QVari
         } else {
             const QString action = stringValue(payload, QStringLiteral("action"));
             if (!QStringList{QStringLiteral("list"), QStringLiteral("retry"), QStringLiteral("create"),
-                             QStringLiteral("edit"), QStringLiteral("cancel"), QStringLiteral("delete")}.contains(action))
+                             QStringLiteral("edit"), QStringLiteral("cancel"), QStringLiteral("delete"),
+                             QStringLiteral("restore")}.contains(action))
                 return reject(QStringLiteral("未知的分享操作。"));
             if (payload.contains(QStringLiteral("body")) && payload.value(QStringLiteral("body")).metaType().id() != QMetaType::QVariantMap)
                 return reject(QStringLiteral("分享请求 body 必须为对象。"));
@@ -764,6 +930,22 @@ bool LauncherAdapter::validateCommandPayload(const QString& command, const QVari
                     || payload.value(QStringLiteral("templatePrompt")).toString().size() > 20000))
                 return reject(QStringLiteral("提示词模板格式无效。"));
         }
+        if (command == QStringLiteral("ai.agents.get") || command == QStringLiteral("ai.agents.delete")
+            || command == QStringLiteral("ai.templates.delete")) {
+            if (!stringField(QStringLiteral("id"), 128, true))
+                return reject(QStringLiteral("AI 记录标识无效。"));
+        }
+        if (command == QStringLiteral("ai.agents.save")
+            && payload.value(QStringLiteral("conversation")).metaType().id() != QMetaType::QVariantMap)
+            return reject(QStringLiteral("AI 会话内容格式无效。"));
+        if (command == QStringLiteral("ai.agents.message")) {
+            if (!stringField(QStringLiteral("conversationId"), 128, true)
+                || payload.value(QStringLiteral("message")).metaType().id() != QMetaType::QVariantMap)
+                return reject(QStringLiteral("AI 会话消息格式无效。"));
+        }
+        if (command == QStringLiteral("ai.templates.save")
+            && payload.value(QStringLiteral("template")).metaType().id() != QMetaType::QVariantMap)
+            return reject(QStringLiteral("AI 提示词模板格式无效。"));
         return true;
     }
     if (command == QStringLiteral("tela.render")) {
@@ -805,8 +987,11 @@ bool LauncherAdapter::validateCommandPayload(const QString& command, const QVari
         if (!stringField(QStringLiteral("plugin"), 256, true))
             return reject(QStringLiteral("插件名称无效。"));
     }
-    if (command == QStringLiteral("plugins.confirmSwitch") && !stringField(QStringLiteral("revision"), 256, true))
-        return reject(QStringLiteral("插件版本为空。"));
+    if (command == QStringLiteral("plugins.confirmSwitch")) {
+        if (!stringField(QStringLiteral("plugin"), 256, true)
+            || !stringField(QStringLiteral("revision"), 256, true))
+            return reject(QStringLiteral("插件版本请求无效。"));
+    }
     if (command == QStringLiteral("packages.install") || command == QStringLiteral("packages.uninstall")) {
         if (!stringField(QStringLiteral("package"), 512, true))
             return reject(QStringLiteral("软件包名称无效。"));
@@ -837,8 +1022,9 @@ bool LauncherAdapter::validateCommandPayload(const QString& command, const QVari
 
 bool LauncherAdapter::validateFileCommandPayload(const QString& command, const QVariantMap& payload)
 {
-    const auto reject = [this](const QString& message) {
-        showToast(message, true, QStringLiteral("invalid_payload"));
+    const auto reject = [this, &payload](const QString& message) {
+        showToast(message, true, QStringLiteral("invalid_payload"),
+                  payload.value(QStringLiteral("requestId")).toString());
         return false;
     };
     if (command == QStringLiteral("models.move")) {

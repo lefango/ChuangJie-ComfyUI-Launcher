@@ -25,6 +25,7 @@ struct ShareLibraryPort {
     std::function<QString(const QString&)> resolvePath;
 
     static ShareLibraryPort filesystem(const QString& installationRoot);
+    static ShareLibraryPort fromLibraryRoot(const QString& libraryRoot);
 };
 
 struct ShareHttpServerOptions {

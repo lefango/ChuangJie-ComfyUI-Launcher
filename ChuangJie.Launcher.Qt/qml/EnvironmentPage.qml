@@ -1,6 +1,7 @@
 ﻿pragma ComponentBehavior: Bound
 import QtQuick 6.12
 import QtQuick.Controls 6.12
+import QtQuick.Dialogs 6.12
 import QtQuick.Layouts 6.12
 
 Item {
@@ -24,6 +25,27 @@ Item {
     property var savedPaths: ({})
     property string environmentFeedback: ""
     property bool environmentRejected: false
+    property string environmentAction: ""
+    property string environmentRequestId: ""
+    property bool environmentChecking: false
+    property bool environmentCreating: false
+    property bool environmentTestingMirror: false
+    property bool environmentExporting: false
+    property bool packagesLoading: false
+    property string packagesRequestId: ""
+    property string packagesOperation: ""
+    property string packagesFeedback: ""
+    property bool packagesRejected: false
+    property string packagesOverrideProfile: ""
+    property var packagesOverride: []
+    property bool hasPackagesOverride: false
+    property string diagnosticsProfile: ""
+    property var diagnosticsOverride: []
+    property bool hasDiagnosticsOverride: false
+    property bool waitingForCreatedProfile: false
+    property string createdProfileId: ""
+    property string createFeedback: ""
+    property bool createRejected: false
 
     property string newName: "ComfyUI 独立环境"
     property string newPath: ""
@@ -43,9 +65,26 @@ Item {
         { "id": "git", "label": "Git" }
     ]
     readonly property bool blocked: launcherState.environmentBlocked
+    readonly property bool environmentBusy: environmentChecking || environmentCreating
+                                                  || environmentTestingMirror || environmentExporting
+    readonly property bool environmentControlsEnabled: !blocked && !environmentBusy
+    readonly property bool canCreate: !blocked && newName.trim().length > 0
+                                      && newPath.trim().length > 0 && repository.trim().length > 0
+    readonly property string environmentKey: JSON.stringify([
+        String(launcherState.currentProfileId || ""),
+        launcherState.environment ? String(launcherState.environment.comfyPath || "") : "",
+        launcherState.environment ? String(launcherState.environment.pythonPath || "") : "",
+        launcherState.environment ? String(launcherState.environment.gitPath || "") : ""
+    ])
+    readonly property var diagnostics: hasDiagnosticsOverride
+                                        && diagnosticsProfile === String(launcherState.currentProfileId || "")
+                                        ? diagnosticsOverride : launcherState.diagnostics
+    readonly property var packageSource: hasPackagesOverride
+                                         && packagesOverrideProfile === launcherState.currentProfileId
+                                         ? packagesOverride : (launcherState.packages || [])
     readonly property var filteredPackages: {
         const term = String(packageSearch || "").trim().toLowerCase()
-        const source = launcherState.packages || []
+        const source = packageSource
         if (!term) return source
         return source.filter(function(item) {
             return String(item.name || "").toLowerCase().indexOf(term) >= 0
@@ -82,6 +121,156 @@ Item {
         environmentFeedback = ""
         environmentRejected = false
     }
+    function nextRequestId(prefix) {
+        return prefix + "-" + Date.now() + "-" + Math.floor(Math.random() * 1000000000)
+    }
+    function resetEnvironmentState() {
+        const keepCreateSuccess = createdProfileId.length > 0
+                && createdProfileId === String(launcherState.currentProfileId || "")
+        environmentAction = ""
+        environmentRequestId = ""
+        environmentChecking = false
+        environmentCreating = false
+        environmentTestingMirror = false
+        environmentExporting = false
+        environmentFeedback = ""
+        environmentRejected = false
+        packagesLoading = false
+        packagesRequestId = ""
+        packagesOperation = ""
+        packagesFeedback = ""
+        packagesRejected = false
+        packagesOverrideProfile = ""
+        packagesOverride = []
+        hasPackagesOverride = false
+        diagnosticsProfile = ""
+        diagnosticsOverride = []
+        hasDiagnosticsOverride = false
+        savedEditId = ""
+        savedProfileId = ""
+        savedPaths = ({})
+        if (!keepCreateSuccess) {
+            createFeedback = ""
+            createRejected = false
+        }
+        waitingForCreatedProfile = false
+        createdProfileId = ""
+        syncAuthoritativePaths(true)
+    }
+    function finishCreateSuccess(profileId) {
+        createdProfileId = String(profileId || "")
+        waitingForCreatedProfile = createdProfileId.length === 0
+        createRejected = false
+        createFeedback = "独立环境已创建并切换。"
+    }
+    function sendEnvironmentCommand(command, payload, label, allowBusy) {
+        if (blocked || (environmentBusy && allowBusy !== true)) return false
+        const requestId = nextRequestId(command.replace(".", "-"))
+        environmentAction = command
+        environmentRequestId = requestId
+        environmentFeedback = ""
+        environmentRejected = false
+        const request = Object.assign({ "requestId": requestId }, payload || ({}))
+        if (launcherState.currentProfileId.length > 0 && request.profileId === undefined
+                && command !== "environment.add" && command !== "environment.create") {
+            request.profileId = launcherState.currentProfileId
+        }
+        const accepted = adapter.sendCommand(command, request)
+        if (!accepted) {
+            environmentRequestId = ""
+            environmentAction = ""
+            environmentRejected = true
+            environmentFeedback = label + "未能提交。"
+        }
+        return accepted
+    }
+    function checkEnvironment() {
+        if (!launcherState.environment || !launcherState.currentProfileId) {
+            environmentRejected = true
+            environmentFeedback = "请先添加或选择 ComfyUI 环境。"
+            return
+        }
+        if (blocked || environmentBusy) return
+        environmentChecking = true
+        if (!sendEnvironmentCommand("environment.check", {}, "环境检查", true))
+            environmentChecking = false
+    }
+    function exportSnapshot() {
+        if (blocked || environmentBusy) return
+        if (!launcherState.environment || !launcherState.currentProfileId) {
+            environmentRejected = true
+            environmentFeedback = "请先添加或选择 ComfyUI 环境。"
+            return
+        }
+        snapshotSaveDialog.open()
+    }
+    function sendExportSnapshot(fileUrl) {
+        const destination = String(fileUrl || "").trim()
+        if (!destination.length) return
+        if (blocked || environmentBusy) return
+        environmentExporting = true
+        if (!sendEnvironmentCommand("environment.exportSnapshot", {
+            "destination": destination,
+            "snapshotPath": destination
+        }, "导出快照", true)) environmentExporting = false
+    }
+    function createEnvironment() {
+        if (blocked || environmentBusy) return
+        if (!canCreate) {
+            createRejected = true
+            createFeedback = !newName.trim() ? "请输入环境名称。"
+                           : !newPath.trim() ? "请输入安装目录。"
+                           : "请输入 ComfyUI 仓库地址。"
+            return
+        }
+        environmentCreating = true
+        createdProfileId = ""
+        createFeedback = ""
+        createRejected = false
+        const requestId = nextRequestId("environment-create")
+        environmentRequestId = requestId
+        environmentAction = "environment.create"
+        const accepted = adapter.sendCommand("environment.create", {
+            "name": newName.trim(),
+            "path": newPath.trim(),
+            "python": seedPython.trim(),
+            "git": newGit.trim(),
+            "repository": repository.trim(),
+            "requestId": requestId
+        })
+        if (!accepted) {
+            environmentCreating = false
+            environmentRequestId = ""
+            environmentAction = ""
+            createRejected = true
+            createFeedback = "新建环境请求未能提交。"
+        }
+    }
+    function testMirror() {
+        if (blocked || environmentBusy) return
+        environmentTestingMirror = true
+        if (!sendEnvironmentCommand("environment.testMirror", {}, "镜像测试", true))
+            environmentTestingMirror = false
+    }
+    function packagesCommand(command, payload) {
+        if (blocked) return
+        const requestId = nextRequestId(command.replace(/\./g, "-"))
+        packagesRequestId = requestId
+        packagesOperation = command
+        packagesFeedback = ""
+        packagesRejected = false
+        const request = Object.assign({
+            "requestId": requestId,
+            "profileId": launcherState.currentProfileId
+        }, payload || ({}))
+        if (!adapter.sendCommand(command, request)) {
+            packagesRequestId = ""
+            packagesOperation = ""
+            packagesRejected = true
+            packagesFeedback = "软件包操作未能提交。"
+            packagesLoading = false
+        }
+    }
     function saveEnvironment() {
         if (blocked || !launcherState.currentProfileId) return
         const editId = "env-" + Date.now() + "-" + Math.floor(Math.random() * 1000000000)
@@ -109,6 +298,7 @@ Item {
         return match ? match[0].toLowerCase().replace(/_/g, "-") : ""
     }
     function packageAction(action, value) {
+        if (blocked || packagesLoading) return
         const normalized = normalizedPackage(value)
         if (["torch", "torchvision", "torchaudio"].indexOf(normalized) >= 0) {
             navigate("torch")
@@ -119,27 +309,223 @@ Item {
             notify("环境基础工具由启动器管理。")
             return
         }
-        if (!String(value || "").trim()) {
+        const trimmed = String(value || "").trim()
+        if (!trimmed) {
             notify("请输入包名或版本。")
             return
         }
-        if (action === "uninstall") {
-            adapter.sendCommand("packages.uninstall", { "package": String(value).trim(), "profileId": launcherState.currentProfileId })
-        } else {
-            adapter.sendCommand("packages.install", { "package": String(value).trim(), "profileId": launcherState.currentProfileId })
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]*(?:==[A-Za-z0-9][A-Za-z0-9.!+_-]*)?$/.test(trimmed)) {
+            notify("请输入单个包名或 name==version，不支持命令参数。")
+            return
         }
+        packagesLoading = true
+        packagesCommand(action === "uninstall" ? "packages.uninstall" : "packages.install",
+                        { "package": trimmed })
     }
 
-    onActiveChanged: if (active) { syncAuthoritativePaths(true); if (launcherState.environment && !blocked) adapter.sendCommand("packages.refresh") }
-    Component.onCompleted: { syncAuthoritativePaths(true); if (active && launcherState.environment && !blocked) adapter.sendCommand("packages.refresh") }
+    function refreshPackages() {
+        if (blocked || packagesLoading) return
+        packagesLoading = true
+        packagesCommand("packages.refresh")
+    }
+    function runPackagesCommand(command, payload, feedback) {
+        if (blocked || packagesLoading) return
+        packagesLoading = true
+        packagesFeedback = feedback || ""
+        packagesRejected = false
+        packagesCommand(command, payload)
+    }
+    function installLocalWheel() {
+        if (blocked || packagesLoading) return
+        wheelOpenDialog.open()
+    }
+    function sendLocalWheel(fileUrl) {
+        const path = String(fileUrl || "").trim()
+        if (!path.length) return
+        runPackagesCommand("packages.installWheel", { "path": path, "wheelPath": path }, "")
+    }
+
+    onActiveChanged: if (active) { syncAuthoritativePaths(true); if (launcherState.environment && !blocked) refreshPackages() }
+    Component.onCompleted: { syncAuthoritativePaths(true); if (active && launcherState.environment && !blocked) refreshPackages() }
+    onEnvironmentKeyChanged: {
+        if (waitingForCreatedProfile) {
+            waitingForCreatedProfile = false
+            resetEnvironmentState()
+            createdProfileId = String(launcherState.currentProfileId || "")
+            createRejected = false
+            createFeedback = "独立环境已创建并切换。"
+        } else {
+            resetEnvironmentState()
+        }
+        if (active && launcherState.environment && !blocked) Qt.callLater(refreshPackages)
+    }
 
     Connections {
         target: page.adapter
-        function onCurrentProfileIdChanged() { page.syncAuthoritativePaths(true) }
         function onEventReceived(event) {
             const type = String(event.type || "")
-            if (type === "environmentSaved" && event.editId === page.savedEditId
-                    && String(event.profileId || "") === page.savedProfileId) {
+            const command = String(event.command || "")
+            const requestId = String(event.requestId || "")
+            const eventProfile = String(event.profileId || "")
+            const profileMatches = !eventProfile
+                    || eventProfile === String(page.launcherState.currentProfileId || "")
+            const matchesEnvironment = page.environmentRequestId.length > 0
+                    && requestId === page.environmentRequestId
+            const matchesPackages = page.packagesRequestId.length > 0
+                    && requestId === page.packagesRequestId
+            if (!profileMatches && type !== "environmentCreated") return
+            if (type === "environmentSelected" && page.savedEditId.length > 0) {
+                page.savedEditId = ""
+                page.savedProfileId = ""
+                page.savedPaths = ({})
+            }
+            if (type === "diagnostics" && page.environmentAction === "environment.check") {
+                if (requestId && !matchesEnvironment) return
+                if (!requestId && command && command !== "environment.check") return
+                const items = page.launcherState.asList(event.items)
+                page.diagnosticsOverride = items
+                page.diagnosticsProfile = String(page.launcherState.currentProfileId || "")
+                page.hasDiagnosticsOverride = true
+                const failed = items.filter(function(item) { return item && item.passed !== true }).length
+                const rejected = event.ok === false || failed > 0
+                page.environmentChecking = false
+                page.environmentAction = ""
+                page.environmentRequestId = ""
+                page.environmentRejected = rejected
+                page.environmentFeedback = event.ok === false
+                        ? String(event.message || "环境检查失败。")
+                        : failed > 0
+                          ? "环境检查完成，发现 " + failed + " 项需要处理。"
+                          : String(event.message || "环境检查通过。")
+                return
+            }
+            if (type === "environmentCreated"
+                    && (page.environmentCreating || page.environmentAction === "environment.create")
+                    && (!requestId || requestId === page.environmentRequestId)
+                    && (!command || command === "environment.create")) {
+                page.environmentCreating = false
+                page.environmentAction = ""
+                page.environmentRequestId = ""
+                if (event.ok === false) {
+                    page.createRejected = true
+                    page.createFeedback = String(event.message || "新建环境失败。")
+                } else {
+                    page.finishCreateSuccess(event.profileId
+                            || (event.profile && event.profile.id) || "")
+                }
+                return
+            }
+            if (type === "environmentSnapshot"
+                    && page.environmentAction === "environment.exportSnapshot"
+                    && (!requestId || matchesEnvironment)
+                    && (!command || command === "environment.exportSnapshot")) {
+                page.environmentExporting = false
+                page.environmentAction = ""
+                page.environmentRequestId = ""
+                page.environmentRejected = event.ok === false
+                page.environmentFeedback = event.ok === false
+                        ? String(event.message || "环境快照导出失败。")
+                        : event.snapshotPath
+                          ? "环境快照已导出：" + String(event.snapshotPath)
+                          : String(event.message || "环境快照已导出。")
+                return
+            }
+            if (type === "mirrorResults" || type === "mirrorDone") {
+                if (page.environmentAction !== "environment.testMirror"
+                        || (requestId && !matchesEnvironment)
+                        || (!requestId && command && command !== "environment.testMirror")) return
+                if (type === "mirrorResults" && event.ok !== false && event.done !== true) {
+                    page.environmentFeedback = String(event.message || "正在测试镜像源…")
+                    return
+                }
+                page.environmentTestingMirror = false
+                page.environmentAction = ""
+                page.environmentRequestId = ""
+                const message = String(event.message || event.detail || "")
+                page.environmentRejected = event.ok === false
+                page.environmentFeedback = message.length > 0 ? message : "镜像源测试完成。"
+                return
+            }
+            if (type === "toast" && page.packagesLoading
+                    && (matchesPackages
+                        || (command === page.packagesOperation
+                            && (!requestId || requestId === page.packagesRequestId)))) {
+                const failed = String(event.severity || "") !== "info"
+                page.packagesLoading = false
+                page.packagesRejected = failed
+                page.packagesFeedback = String(event.message
+                        || (failed ? "软件包操作失败。" : "软件包操作已完成。"))
+                page.packagesRequestId = ""
+                page.packagesOperation = ""
+                return
+            }
+            if (type === "packages" || type === "packageResult") {
+                const hasList = event.packages !== undefined && event.packages !== null
+                if (!page.packagesLoading) {
+                    if (type === "packages" && hasList && profileMatches
+                            && (!command || command.startsWith("packages.")
+                                || command === "patches.update")) {
+                        page.packagesOverride = page.launcherState.asList(event.packages)
+                        page.packagesOverrideProfile = page.launcherState.currentProfileId
+                        page.hasPackagesOverride = true
+                    }
+                    return
+                }
+                if (requestId && !matchesPackages) return
+                if (!requestId && command && command !== page.packagesOperation) return
+                const failed = event.ok === false
+                if (hasList) {
+                    page.packagesOverride = page.launcherState.asList(event.packages)
+                    page.packagesOverrideProfile = page.launcherState.currentProfileId
+                    page.hasPackagesOverride = true
+                }
+                const isMutation = page.packagesOperation.startsWith("packages.install")
+                        || page.packagesOperation.startsWith("packages.uninstall")
+                if (type === "packageResult" || !isMutation) {
+                    page.packagesLoading = false
+                    page.packagesRejected = failed
+                    page.packagesRequestId = ""
+                    page.packagesFeedback = failed
+                            ? String(event.message || "软件包操作失败。")
+                            : page.packagesOperation === "packages.refresh"
+                              ? String(event.message || "软件包列表已更新。")
+                              : String(event.message || "软件包操作已完成。")
+                    page.packagesOperation = ""
+                }
+                return
+            }
+            if (type === "toast" && page.environmentRequestId.length > 0
+                    && (!requestId || matchesEnvironment)
+                    && (!command || command === page.environmentAction)) {
+                if (String(event.severity || "") === "info") {
+                    if (command === page.environmentAction || matchesEnvironment) {
+                        page.environmentChecking = false
+                        page.environmentCreating = false
+                        page.environmentTestingMirror = false
+                        page.environmentExporting = false
+                        page.environmentAction = ""
+                        page.environmentRequestId = ""
+                    }
+                    return
+                }
+                const failedCreate = page.environmentAction === "environment.create"
+                page.environmentChecking = false
+                page.environmentCreating = false
+                page.environmentTestingMirror = false
+                page.environmentExporting = false
+                page.environmentAction = ""
+                page.environmentRequestId = ""
+                page.environmentRejected = true
+                page.environmentFeedback = String(event.message || "当前环境操作失败。")
+                if (failedCreate) {
+                    page.createRejected = true
+                    page.createFeedback = String(event.message || "新建环境失败。")
+                }
+                return
+            }
+            if (type === "environmentSaved" && page.savedEditId.length > 0
+                    && event.editId === page.savedEditId
+                    && (!event.profileId || String(event.profileId) === page.savedProfileId)) {
                 const paths = event.paths && typeof event.paths === "object" ? event.paths : ({})
                 if (paths.comfyPath !== undefined && page.savedPaths.comfyPath === page.comfyPath)
                     page.comfyPath = String(paths.comfyPath)
@@ -151,11 +537,13 @@ Item {
                 page.dirtyField = ""
                 page.environmentRejected = false
                 page.environmentFeedback = "环境路径已保存。"
-            } else if (type === "environmentRejected" && event.editId === page.savedEditId) {
+            } else if (type === "environmentRejected" && page.savedEditId.length > 0
+                       && (!event.editId || event.editId === page.savedEditId)) {
                 page.savedEditId = ""
                 page.environmentRejected = true
                 page.environmentFeedback = String(event.message || "环境路径保存失败，草稿已保留。")
             } else if (type === "toast" && page.savedEditId.length > 0
+                       && (!command || command === "environment.save")
                        && ["unsupported_command", "invalid_payload", "identity_mismatch",
                            "environment_switching"].indexOf(String(event.code || "")) >= 0) {
                 page.savedEditId = ""
@@ -163,6 +551,23 @@ Item {
                 page.environmentFeedback = String(event.message || "当前宿主未接受环境路径保存请求。")
             }
         }
+    }
+
+    FileDialog {
+        id: snapshotSaveDialog
+        title: "导出环境配置快照"
+        fileMode: FileDialog.SaveFile
+        nameFilters: ["JSON 配置快照 (*.json)"]
+        defaultSuffix: "json"
+        onAccepted: page.sendExportSnapshot(selectedFile)
+    }
+
+    FileDialog {
+        id: wheelOpenDialog
+        title: "选择本地 Python Wheel"
+        fileMode: FileDialog.OpenFile
+        nameFilters: ["Python Wheel (*.whl)"]
+        onAccepted: page.sendLocalWheel(selectedFile)
     }
 
     ScrollView {
@@ -197,7 +602,7 @@ Item {
 
             Rectangle {
                 Layout.fillWidth: true
-                visible: page.environmentFeedback.length > 0 || page.launcherState.diagnostics.length > 0
+                visible: page.environmentFeedback.length > 0 || page.diagnostics.length > 0
                 Layout.preferredHeight: visible ? feedbackColumn.implicitHeight + 24 : 0
                 radius: 11
                 color: page.environmentRejected ? page.theme.dangerSoft : page.theme.panelRaised
@@ -217,7 +622,7 @@ Item {
                         wrapMode: Text.WordWrap
                     }
                     Repeater {
-                        model: page.launcherState.diagnostics
+                        model: page.diagnostics
                         delegate: Text {
                             required property var modelData
                             Layout.fillWidth: true
@@ -245,17 +650,26 @@ Item {
                         theme: page.theme
                         model: page.profileChoices
                         currentIndex: page.currentProfileIndex
-                        enabled: !page.blocked && page.launcherState.profiles.length > 0
+                        enabled: page.environmentControlsEnabled
+                                 && page.launcherState.profiles.length > 0
                         onActivated: function(index) {
                             if (index >= 0 && index < page.launcherState.profiles.length)
                                 page.adapter.sendCommand("environment.select", { "id": page.launcherState.profiles[index].id })
                         }
                     }
-                    CjButton { theme: page.theme; text: "检查环境"; enabled: !page.blocked; onClicked: page.adapter.sendCommand("environment.check") }
+                    CjButton {
+                        theme: page.theme
+                        text: page.environmentChecking ? "正在检查…" : "检查环境"
+                        enabled: page.environmentControlsEnabled
+                                 && !!page.launcherState.environment
+                                 && !!page.launcherState.currentProfileId
+                        onClicked: page.checkEnvironment()
+                    }
                     CjButton {
                         theme: page.theme
                         text: "添加环境"
-                        enabled: !page.launcherState.taskBusy && !page.launcherState.running
+                        enabled: !page.environmentBusy && !page.launcherState.taskBusy
+                                 && !page.launcherState.running
                                  && page.launcherState.launchState !== "Starting" && page.launcherState.launchState !== "Stopping"
                         onClicked: page.adapter.sendCommand("environment.add")
                     }
@@ -263,7 +677,8 @@ Item {
                         theme: page.theme
                         destructive: true
                         text: "移除环境配置"
-                        enabled: !page.blocked && !!page.launcherState.currentProfileId
+                        enabled: page.environmentControlsEnabled
+                                 && !!page.launcherState.currentProfileId
                         onClicked: page.adapter.sendCommand("environment.remove", { "profileId": page.launcherState.currentProfileId })
                     }
                 }
@@ -327,7 +742,10 @@ Item {
                         theme: page.theme
                         tone: "primary"
                         text: "保存环境路径"
-                        enabled: !page.blocked && page.dirtyField.length > 0
+                        enabled: page.environmentControlsEnabled
+                                 && page.dirtyField.length > 0
+                                 && page.comfyPath.trim().length > 0
+                                 && page.pythonPath.trim().length > 0
                         onClicked: page.saveEnvironment()
                     }
                     Text {
@@ -352,15 +770,63 @@ Item {
                     columnSpacing: 12
                     rowSpacing: 9
                     Text { text: "环境名称"; color: page.theme.textMuted; font.pixelSize: 11 }
-                    CjTextField { Layout.fillWidth: true; theme: page.theme; text: page.newName; onTextEdited: page.newName = text }
+                    CjTextField {
+                        Layout.fillWidth: true
+                        theme: page.theme
+                        text: page.newName
+                        enabled: !page.environmentBusy
+                        placeholderText: "环境名称"
+                        Accessible.name: "环境名称"
+                        onTextEdited: { page.newName = text; page.createRejected = false; page.createFeedback = "" }
+                    }
                     Text { text: "安装目录"; color: page.theme.textMuted; font.pixelSize: 11 }
-                    CjTextField { Layout.fillWidth: true; theme: page.theme; text: page.newPath; placeholderText: "目标安装目录"; onTextEdited: page.newPath = text }
+                    CjTextField {
+                        Layout.fillWidth: true
+                        theme: page.theme
+                        text: page.newPath
+                        enabled: !page.environmentBusy
+                        placeholderText: "目标安装目录"
+                        Accessible.name: "安装目录"
+                        onTextEdited: { page.newPath = text; page.createRejected = false; page.createFeedback = "" }
+                    }
                     Text { text: "基础 Python"; color: page.theme.textMuted; font.pixelSize: 11 }
-                    CjTextField { Layout.fillWidth: true; theme: page.theme; text: page.seedPython; placeholderText: "可选"; onTextEdited: page.seedPython = text }
+                    CjTextField {
+                        Layout.fillWidth: true
+                        theme: page.theme
+                        text: page.seedPython
+                        enabled: !page.environmentBusy
+                        placeholderText: "可选"
+                        Accessible.name: "基础 Python"
+                        onTextEdited: page.seedPython = text
+                    }
                     Text { text: "Git 程序"; color: page.theme.textMuted; font.pixelSize: 11 }
-                    CjTextField { Layout.fillWidth: true; theme: page.theme; text: page.newGit; onTextEdited: page.newGit = text }
+                    CjTextField {
+                        Layout.fillWidth: true
+                        theme: page.theme
+                        text: page.newGit
+                        enabled: !page.environmentBusy
+                        placeholderText: "git"
+                        Accessible.name: "新环境 Git 程序"
+                        onTextEdited: page.newGit = text
+                    }
                     Text { text: "ComfyUI 仓库"; color: page.theme.textMuted; font.pixelSize: 11 }
-                    CjTextField { Layout.fillWidth: true; theme: page.theme; text: page.repository; onTextEdited: page.repository = text }
+                    CjTextField {
+                        Layout.fillWidth: true
+                        theme: page.theme
+                        text: page.repository
+                        enabled: !page.environmentBusy
+                        placeholderText: "ComfyUI Git 仓库地址"
+                        Accessible.name: "ComfyUI 仓库"
+                        onTextEdited: { page.repository = text; page.createRejected = false; page.createFeedback = "" }
+                    }
+                }
+                Text {
+                    Layout.fillWidth: true
+                    visible: page.createFeedback.length > 0
+                    text: page.createFeedback
+                    color: page.createRejected ? page.theme.danger : page.theme.success
+                    font.pixelSize: 11
+                    wrapMode: Text.WordWrap
                 }
                 RowLayout {
                     Layout.fillWidth: true
@@ -368,16 +834,9 @@ Item {
                     CjButton {
                         theme: page.theme
                         tone: "primary"
-                        text: "创建独立环境"
-                        enabled: !page.launcherState.taskBusy && !page.launcherState.running
-                                 && page.launcherState.launchState !== "Starting" && page.launcherState.launchState !== "Stopping"
-                        onClicked: page.adapter.sendCommand("environment.create", {
-                            "name": page.newName,
-                            "path": page.newPath,
-                            "python": page.seedPython,
-                            "git": page.newGit,
-                            "repository": page.repository
-                        })
+                        text: page.environmentCreating ? "正在创建…" : "创建独立环境"
+                        enabled: page.canCreate && !page.environmentBusy
+                        onClicked: page.createEnvironment()
                     }
                 }
             }
@@ -404,25 +863,73 @@ Item {
                         compact: true
                         text: page.packageName
                         placeholderText: "包名或 name==version"
+                        Accessible.name: "要安装或卸载的软件包"
                         onTextEdited: page.packageName = text
                     }
-                    CjButton { theme: page.theme; compact: true; text: "刷新列表"; enabled: !page.blocked; onClicked: page.adapter.sendCommand("packages.refresh") }
                     CjButton {
                         theme: page.theme
                         compact: true
-                        text: "测试镜像源"
-                        enabled: !page.blocked
-                        onClicked: page.adapter.sendCommand("environment.testMirror")
+                        text: page.packagesLoading ? "刷新中…" : "刷新列表"
+                        enabled: !page.blocked && !page.packagesLoading && !page.environmentBusy
+                        onClicked: page.refreshPackages()
+                    }
+                    CjButton {
+                        theme: page.theme
+                        compact: true
+                        text: page.environmentTestingMirror ? "测试中…" : "测试镜像源"
+                        enabled: page.environmentControlsEnabled
+                        onClicked: page.testMirror()
                     }
                 }
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 8
-                    CjButton { theme: page.theme; compact: true; text: "安装 / 指定版本"; enabled: !page.blocked; onClicked: page.packageAction("install", page.packageName) }
-                    CjButton { theme: page.theme; compact: true; text: "卸载输入包"; enabled: !page.blocked; onClicked: page.packageAction("uninstall", page.packageName) }
-                    CjButton { theme: page.theme; compact: true; text: "安装 requirements.txt"; enabled: !page.blocked; onClicked: page.adapter.sendCommand("packages.installRequirements") }
-                    CjButton { theme: page.theme; compact: true; text: "安装内核依赖"; enabled: !page.blocked; onClicked: page.adapter.sendCommand("packages.installCore") }
-                    CjButton { theme: page.theme; compact: true; text: "安装本地 Wheel"; enabled: !page.blocked; onClicked: page.adapter.sendCommand("packages.installWheel") }
+                    CjButton {
+                        theme: page.theme
+                        compact: true
+                        text: "安装 / 指定版本"
+                        enabled: !page.blocked && !page.packagesLoading && !page.environmentBusy
+                                 && page.packageName.trim().length > 0
+                        onClicked: page.packageAction("install", page.packageName)
+                    }
+                    CjButton {
+                        theme: page.theme
+                        compact: true
+                        text: "卸载输入包"
+                        enabled: !page.blocked && !page.packagesLoading && !page.environmentBusy
+                                 && page.packageName.trim().length > 0
+                        onClicked: page.packageAction("uninstall", page.packageName)
+                    }
+                    CjButton {
+                        theme: page.theme
+                        compact: true
+                        text: "安装 requirements.txt"
+                        enabled: !page.blocked && !page.packagesLoading && !page.environmentBusy
+                        onClicked: page.runPackagesCommand("packages.installRequirements", {}, "")
+                    }
+                    CjButton {
+                        theme: page.theme
+                        compact: true
+                        text: "安装内核依赖"
+                        enabled: !page.blocked && !page.packagesLoading && !page.environmentBusy
+                        onClicked: page.runPackagesCommand("packages.installCore", {}, "")
+                    }
+                    CjButton {
+                        theme: page.theme
+                        compact: true
+                        text: "安装本地 Wheel"
+                        enabled: !page.blocked && !page.packagesLoading && !page.environmentBusy
+                        onClicked: page.installLocalWheel()
+                    }
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    visible: page.packagesFeedback.length > 0
+                    text: page.packagesFeedback
+                    color: page.packagesRejected ? page.theme.danger : page.theme.textMuted
+                    font.pixelSize: 11
+                    wrapMode: Text.WordWrap
                 }
 
                 Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: page.theme.border }
@@ -430,7 +937,9 @@ Item {
                 Text {
                     Layout.fillWidth: true
                     visible: page.filteredPackages.length === 0
-                    text: page.packageSearch.length > 0 ? "没有匹配的软件包。" : "当前环境没有已读取的软件包，请点击刷新列表。"
+                    text: page.packagesLoading ? "正在读取当前环境的软件包…"
+                          : page.packageSearch.length > 0 ? "没有匹配的软件包。"
+                          : "当前环境没有已读取的软件包，请点击刷新列表。"
                     color: page.theme.textMuted
                     font.pixelSize: 12
                     horizontalAlignment: Text.AlignHCenter
@@ -481,7 +990,7 @@ Item {
                                 theme: page.theme
                                 compact: true
                                 text: "卸载"
-                                enabled: !page.blocked
+                                enabled: !page.blocked && !page.packagesLoading && !page.environmentBusy
                                 onClicked: page.packageAction("uninstall", packageRow.modelData.name)
                             }
                         }
@@ -518,13 +1027,12 @@ Item {
                     CjButton {
                         theme: page.theme
                         text: "安装 PyTorch"
-                        enabled: !page.blocked
+                        enabled: !page.blocked && !page.packagesLoading && !page.environmentBusy
                         onClicked: {
-                            page.adapter.sendCommand("packages.installTorch", {
+                            page.runPackagesCommand("packages.installTorch", {
                                 "indexUrl": page.torchIndex,
-                                "version": page.torchVersion,
-                                "profileId": page.launcherState.currentProfileId
-                            })
+                                "version": page.torchVersion.trim()
+                            }, "")
                             page.navigate("torch")
                         }
                     }

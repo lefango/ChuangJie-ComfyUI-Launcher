@@ -19,9 +19,13 @@ const QStringList& allowedCommands()
         QStringLiteral("packages.refresh"), QStringLiteral("packages.install"), QStringLiteral("packages.installCore"), QStringLiteral("packages.uninstall"), QStringLiteral("packages.installRequirements"), QStringLiteral("packages.installTorch"), QStringLiteral("packages.installWheel"),
         QStringLiteral("patches.refresh"), QStringLiteral("patches.update"), QStringLiteral("kernel.installFirst"), QStringLiteral("kernel.refresh"), QStringLiteral("kernel.switch"),
         QStringLiteral("plugins.refresh"), QStringLiteral("plugins.install"), QStringLiteral("plugins.enable"), QStringLiteral("plugins.disable"), QStringLiteral("plugins.update"), QStringLiteral("plugins.switch"), QStringLiteral("plugins.uninstall"), QStringLiteral("plugins.confirmSwitch"), QStringLiteral("plugins.cancelSwitch"),
-        QStringLiteral("console.clear"), QStringLiteral("console.save"), QStringLiteral("console.cancel"), QStringLiteral("console.stop"), QStringLiteral("extensions.refresh"), QStringLiteral("extensions.open"), QStringLiteral("extensions.execute"),
+        QStringLiteral("console.clear"), QStringLiteral("console.save"), QStringLiteral("console.cancel"), QStringLiteral("console.stop"), QStringLiteral("extensions.refresh"), QStringLiteral("extensions.open"), QStringLiteral("extensions.execute"), QStringLiteral("extensions.cancel"),
         QStringLiteral("lora.request"), QStringLiteral("models.move"), QStringLiteral("mirrors.save"), QStringLiteral("mirrors.test"), QStringLiteral("materials.request"), QStringLiteral("output.request"), QStringLiteral("shares.request"),
         QStringLiteral("ai.configs.get"), QStringLiteral("ai.configs.save"), QStringLiteral("ai.models.list"), QStringLiteral("ai.config.test"), QStringLiteral("ai.chat"),
+        QStringLiteral("ai.agents.list"), QStringLiteral("ai.agents.get"), QStringLiteral("ai.agents.save"),
+        QStringLiteral("ai.agents.delete"), QStringLiteral("ai.agents.message"),
+        QStringLiteral("ai.agents.importLocalStorage"), QStringLiteral("ai.agents.exportLocalStorage"),
+        QStringLiteral("ai.templates.list"), QStringLiteral("ai.templates.save"), QStringLiteral("ai.templates.delete"),
         QStringLiteral("tela.status"), QStringLiteral("tela.models"), QStringLiteral("tela.assets"), QStringLiteral("tela.render"), QStringLiteral("tela.cancel"), QStringLiteral("tela.checkUpdates"), QStringLiteral("tela.installVersion"), QStringLiteral("tela.importAsset"), QStringLiteral("tela.favoriteOutput")
     };
     return commands;
@@ -50,6 +54,10 @@ qsizetype maximumMessageBytes(const QString& command) noexcept
 {
     if (command == QStringLiteral("materials.request") || command == QStringLiteral("shares.request")) return 96 * 1024 * 1024;
     if (command == QStringLiteral("lora.request")) return 4 * 1024 * 1024;
+    if (command == QStringLiteral("ai.agents.importLocalStorage")
+        || command == QStringLiteral("ai.agents.exportLocalStorage")) return 16 * 1024 * 1024;
+    if (command.startsWith(QStringLiteral("ai.agents."))
+        || command.startsWith(QStringLiteral("ai.templates."))) return 4 * 1024 * 1024;
     if (command == QStringLiteral("ai.configs.save") || command == QStringLiteral("ai.chat") || command == QStringLiteral("tela.render")) return 256 * 1024;
     return 16 * 1024;
 }

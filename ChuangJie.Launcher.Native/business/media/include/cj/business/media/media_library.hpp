@@ -73,6 +73,9 @@ public:
     static constexpr const char* ImageHost = "materials.launcher.local";
 
     explicit MediaLibrary(const QString& installationRoot);
+    // Explicit root for installations whose active image library is the
+    // legacy 素材库 directory instead of materials/image_library.
+    MediaLibrary(const QString& installationRoot, const QString& libraryRoot);
 
     QString rootPath() const { return rootPath_; }
     QString indexFilePath() const;

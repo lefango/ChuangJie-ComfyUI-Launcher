@@ -110,7 +110,8 @@ signals:
     void windowActionRequested(const QString& action);
 
 private:
-    void showToast(const QString& message, bool isError = true, const QString& code = {});
+    void showToast(const QString& message, bool isError = true, const QString& code = {},
+                   const QString& requestId = {});
     [[nodiscard]] bool validateCommandPayload(const QString& command, const QVariantMap& payload);
     [[nodiscard]] bool validateFileCommandPayload(const QString& command, const QVariantMap& payload);
     void applyRuntimeState(const QVariantMap& state);

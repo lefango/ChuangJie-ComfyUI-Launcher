@@ -3,18 +3,19 @@
 #include <QCoreApplication>
 #include <QThread>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QLockFile>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QSaveFile>
 #include <QScopeGuard>
 #include <QSslSocket>
-#include <QTemporaryFile>
 #include <QTimer>
 #include <QElapsedTimer>
 #include <QHash>
@@ -61,38 +62,6 @@ QString safeMessage(ErrorKind kind)
     case ErrorKind::None: return {};
     }
     return QStringLiteral("Download failed.");
-}
-
-bool resetPart(QFile& file)
-{
-    if (!file.isOpen() && !file.open(QIODevice::WriteOnly | QIODevice::Truncate))
-        return false;
-    return file.resize(0) && file.seek(0) && file.flush();
-}
-
-QByteArray responseValidator(QNetworkReply* reply)
-{
-    const QByteArray etag = reply->rawHeader("ETag").trimmed();
-    if (etag.size() >= 2 && etag.startsWith('"') && etag.endsWith('"'))
-        return QByteArray("etag:") + etag;
-
-    const QByteArray modified = reply->rawHeader("Last-Modified").trimmed();
-    if (!modified.isEmpty())
-        return QByteArray("last-modified:") + modified;
-    return {};
-}
-
-bool validatorMatches(QNetworkReply* reply, const QByteArray& validator)
-{
-    if (validator.startsWith("etag:")) {
-        const QByteArray response = reply->rawHeader("ETag").trimmed();
-        return response.isEmpty() || QByteArray("etag:") + response == validator;
-    }
-    if (validator.startsWith("last-modified:")) {
-        const QByteArray response = reply->rawHeader("Last-Modified").trimmed();
-        return response.isEmpty() || QByteArray("last-modified:") + response == validator;
-    }
-    return false;
 }
 
 bool parseContentRange(const QByteArray& value, qint64* first, qint64* last, qint64* total)
@@ -188,7 +157,15 @@ bool sourceIsSafe(const QUrl& source)
     return source.isValid() && !source.isRelative()
         && (source.scheme().compare(QStringLiteral("http"), Qt::CaseInsensitive) == 0
             || source.scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) == 0)
-        && source.host().size() > 0;
+        && !source.host().isEmpty() && source.userInfo().isEmpty();
+}
+
+bool responseUrlIsSafe(const QUrl& url)
+{
+    return url.isValid() && !url.isRelative()
+        && (url.scheme().compare(QStringLiteral("http"), Qt::CaseInsensitive) == 0
+            || url.scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) == 0)
+        && !url.host().isEmpty() && url.userInfo().isEmpty();
 }
 
 bool hasRetryableHttpStatus(int status)
@@ -224,6 +201,170 @@ bool validDestination(const QString& destination, QString* absolutePath)
     *absolutePath = info.absoluteFilePath();
     return !absolutePath->isEmpty() && !info.fileName().isEmpty();
 }
+
+QUrl resourceIdentity(const QUrl& url)
+{
+    auto identity = url.adjusted(QUrl::RemoveUserInfo | QUrl::RemoveQuery | QUrl::RemoveFragment);
+    identity.setScheme(identity.scheme().toLower());
+    identity.setHost(identity.host().toLower());
+    return identity;
+}
+
+QString sourceKey(const QUrl& source)
+{
+    auto normalized = source.adjusted(QUrl::RemoveFragment);
+    normalized.setScheme(normalized.scheme().toLower());
+    normalized.setHost(normalized.host().toLower());
+    const QByteArray bytes = normalized.toString(QUrl::FullyEncoded).toUtf8();
+    return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+}
+
+struct PartialMetadata {
+    QString sourceKey;
+    std::optional<qint64> totalBytes;
+    QByteArray validator;
+    QByteArray expectedSha256;
+    QUrl resourceUrl;
+    bool hasResourceUrl = false;
+
+    bool resumable() const
+    {
+        return !sourceKey.isEmpty() && !validator.isEmpty() && totalBytes.has_value()
+            && *totalBytes > 0 && hasResourceUrl && resourceUrl.isValid();
+    }
+};
+
+QJsonObject metadataToJson(const PartialMetadata& metadata)
+{
+    QJsonObject object{
+        {QStringLiteral("version"), 1},
+        {QStringLiteral("source"), metadata.sourceKey},
+        {QStringLiteral("totalBytes"), *metadata.totalBytes},
+        {QStringLiteral("validator"), QString::fromLatin1(metadata.validator.toBase64())},
+        {QStringLiteral("expectedSha256"), QString::fromLatin1(metadata.expectedSha256.toLower())},
+        {QStringLiteral("resourceUrl"), metadata.resourceUrl.toString(QUrl::FullyEncoded)},
+    };
+    return object;
+}
+
+bool metadataFromJson(const QByteArray& bytes, PartialMetadata* metadata)
+{
+    const auto object = QJsonDocument::fromJson(bytes).object();
+    if (object.value(QStringLiteral("version")).toInt() != 1)
+        return false;
+    const auto source = object.value(QStringLiteral("source")).toString().toLatin1();
+    const auto total = object.value(QStringLiteral("totalBytes"));
+    const auto validator = QByteArray::fromBase64(object.value(QStringLiteral("validator")).toString().toLatin1());
+    const auto digest = object.value(QStringLiteral("expectedSha256")).toString().toLatin1().toLower();
+    const auto resourceUrl = QUrl::fromEncoded(
+        object.value(QStringLiteral("resourceUrl")).toString().toLatin1(), QUrl::StrictMode);
+    const bool sourceValid = source.size() == 64
+        && std::all_of(source.cbegin(), source.cend(), [](char value) {
+            return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f');
+        });
+    const bool digestValid = digest.isEmpty()
+        || (digest.size() == 64 && std::all_of(digest.cbegin(), digest.cend(), [](char value) {
+            return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f');
+        }));
+    if (!sourceValid || !digestValid || !total.isDouble() || total.toInteger(-1) <= 0
+        || validator.isEmpty() || resourceUrl.isEmpty() || !responseUrlIsSafe(resourceUrl)
+        || !resourceUrl.query().isEmpty() || !resourceUrl.fragment().isEmpty())
+        return false;
+    metadata->sourceKey = QString::fromLatin1(source);
+    metadata->totalBytes = total.toInteger();
+    metadata->validator = validator;
+    metadata->expectedSha256 = digest;
+    metadata->resourceUrl = resourceUrl;
+    metadata->hasResourceUrl = true;
+    return true;
+}
+
+bool writeMetadata(const QString& path, const PartialMetadata& metadata, const Cancelled& cancelled)
+{
+    if (!metadata.resumable())
+        return false;
+    const QByteArray bytes = QJsonDocument(metadataToJson(metadata)).toJson(QJsonDocument::Compact);
+    QSaveFile output(path);
+    output.setDirectWriteFallback(false);
+    if (!output.open(QIODevice::WriteOnly) || output.write(bytes) != bytes.size()
+        || !output.flush() || isCancelled(cancelled) || !output.commit())
+        return false;
+    return true;
+}
+
+bool readMetadata(const QString& path, PartialMetadata* metadata)
+{
+    QFile input(path);
+    if (!input.open(QIODevice::ReadOnly) || input.size() > 64 * 1024)
+        return false;
+    return metadataFromJson(input.readAll(), metadata);
+}
+
+void removeFile(const QString& path)
+{
+    if (QFileInfo::exists(path))
+        QFile::remove(path);
+}
+
+bool strongEtag(const QByteArray& etag)
+{
+    return etag.size() >= 2 && etag.startsWith('"') && etag.endsWith('"');
+}
+
+QByteArray responseValidator(QNetworkReply* reply)
+{
+    const QByteArray etag = reply->rawHeader("ETag").trimmed();
+    if (strongEtag(etag))
+        return QByteArray("etag:") + etag;
+
+    const QByteArray modified = reply->rawHeader("Last-Modified").trimmed();
+    if (!modified.isEmpty())
+        return QByteArray("last-modified:") + modified;
+    return {};
+}
+
+bool validatorMatches(QNetworkReply* reply, const QByteArray& validator)
+{
+    if (validator.startsWith("etag:")) {
+        const QByteArray response = reply->rawHeader("ETag").trimmed();
+        return !response.isEmpty() && QByteArray("etag:") + response == validator;
+    }
+    if (validator.startsWith("last-modified:")) {
+        const QByteArray response = reply->rawHeader("Last-Modified").trimmed();
+        return !response.isEmpty() && QByteArray("last-modified:") + response == validator;
+    }
+    return false;
+}
+
+QByteArray ifRangeValue(const QByteArray& validator)
+{
+    const qsizetype separator = validator.indexOf(':');
+    return separator >= 0 ? validator.mid(separator + 1) : QByteArray();
+}
+
+bool prepareResponseUrl(const QUrl& responseUrl,
+    const PartialMetadata* metadata, QUrl* identity)
+{
+    if (!responseUrlIsSafe(responseUrl))
+        return false;
+    const QUrl stable = resourceIdentity(responseUrl);
+    if (metadata && metadata->hasResourceUrl) {
+        if (stable != metadata->resourceUrl)
+            return false;
+        *identity = stable;
+        return true;
+    }
+    *identity = stable;
+    return true;
+}
+
+struct TransferState {
+    QString partPath;
+    QString metadataPath;
+    PartialMetadata metadata;
+    QUrl responseIdentity;
+    std::optional<qint64> responseTotal;
+};
 
 } // namespace
 DownloadResult DownloadService::download(
@@ -279,11 +420,45 @@ DownloadResult DownloadService::download(
     if (!QDir().mkpath(destinationInfo.absolutePath()))
         return fail(ErrorKind::Io);
 
-    QTemporaryFile partOwner(fullDestination + QStringLiteral(".XXXXXX.part"));
-    if (!partOwner.open())
-        return fail(ErrorKind::Io);
-    QFile part(partOwner.fileName());
-    partOwner.close();
+    const QString partPath = fullDestination + QStringLiteral(".part");
+    const QString metadataPath = fullDestination + QStringLiteral(".part.json");
+    const QString lockPath = fullDestination + QStringLiteral(".part.lock");
+    QLockFile downloadLock(lockPath);
+    if (!downloadLock.tryLock(0)) {
+        result.error = ErrorKind::Io;
+        result.message = QStringLiteral("Another download is already writing this destination.");
+        return result;
+    }
+    const auto unlock = qScopeGuard([&] { downloadLock.unlock(); });
+
+    QFile part(partPath);
+    TransferState state{partPath, metadataPath, {}, {}, {}};
+    bool keepPartialOnExit = false;
+    const auto partialCleanup = qScopeGuard([&] {
+        if (!keepPartialOnExit) {
+            removeFile(partPath);
+            removeFile(metadataPath);
+        }
+    });
+    if (QFileInfo::exists(partPath) && QFileInfo::exists(metadataPath)
+        && readMetadata(metadataPath, &state.metadata)) {
+        const qint64 existingSize = QFileInfo(partPath).size();
+        const bool sourceMatches = candidates.size() == 1
+            && state.metadata.sourceKey == sourceKey(candidates.first());
+        const bool digestMatches = state.metadata.expectedSha256.isEmpty()
+            || state.metadata.expectedSha256 == expectedSha256.toLower();
+        const bool sizeValid = existingSize > 0 && state.metadata.totalBytes
+            && existingSize < *state.metadata.totalBytes;
+        if (!sourceMatches || !digestMatches || !sizeValid || !state.metadata.resumable()) {
+            removeFile(partPath);
+            removeFile(metadataPath);
+            state.metadata = {};
+        }
+    } else if (QFileInfo::exists(partPath) || QFileInfo::exists(metadataPath)) {
+        removeFile(partPath);
+        removeFile(metadataPath);
+        state.metadata = {};
+    }
 
     QNetworkAccessManager manager;
     manager.setProxy(proxy);
@@ -291,9 +466,6 @@ DownloadResult DownloadService::download(
     int consecutiveTlsFailures = 0;
     int totalAttempts = 0;
     int previousSourceIndex = -1;
-    QByteArray validator;
-    std::optional<qint64> knownTotal;
-    QUrl partialResponseUrl;
     ErrorKind lastError = ErrorKind::Network;
     bool integrityFailure = false;
 
@@ -327,11 +499,11 @@ DownloadResult DownloadService::download(
         for (int sourceIndex = 0; sourceIndex < candidates.size(); ++sourceIndex) {
             const QUrl source = candidates.at(sourceIndex);
             if (sourceIndex != previousSourceIndex) {
-                if (!resetPart(part))
-                    return fail(ErrorKind::Io);
-                validator.clear();
-                knownTotal.reset();
-                partialResponseUrl.clear();
+                if (previousSourceIndex >= 0 && totalAttempts > 0) {
+                    removeFile(partPath);
+                    removeFile(metadataPath);
+                    state = TransferState{partPath, metadataPath, {}, {}, {}};
+                }
                 previousSourceIndex = sourceIndex;
             }
 
@@ -345,10 +517,16 @@ DownloadResult DownloadService::download(
                 result.attempts = totalAttempts;
                 result.sourceIndex = sourceIndex;
 
-                qint64 offset = QFileInfo(part.fileName()).size();
-                if (offset > 0 && validator.isEmpty()) {
-                    if (!resetPart(part))
-                        return fail(ErrorKind::Io);
+                qint64 offset = QFileInfo::exists(partPath) ? QFileInfo(partPath).size() : 0;
+                const bool canResume = offset > 0 && state.metadata.resumable()
+                    && state.metadata.sourceKey == sourceKey(source)
+                    && (state.metadata.expectedSha256.isEmpty()
+                        || state.metadata.expectedSha256 == expectedSha256.toLower())
+                    && state.metadata.totalBytes && offset < *state.metadata.totalBytes;
+                if (!canResume) {
+                    removeFile(partPath);
+                    removeFile(metadataPath);
+                    state = TransferState{partPath, metadataPath, {}, {}, {}};
                     offset = 0;
                 }
                 if (part.isOpen())
@@ -361,7 +539,7 @@ DownloadResult DownloadService::download(
                 request.setRawHeader("Accept-Encoding", "identity");
                 if (offset > 0) {
                     request.setRawHeader("Range", "bytes=" + QByteArray::number(offset) + "-");
-                    request.setRawHeader("If-Range", validator.mid(validator.indexOf(':') + 1));
+                    request.setRawHeader("If-Range", ifRangeValue(state.metadata.validator));
                 }
 
                 QNetworkReply* reply = manager.get(request);
@@ -380,6 +558,7 @@ DownloadResult DownloadService::download(
                 int status = 0;
                 qint64 received = offset;
                 std::optional<qint64> responseTotal;
+                QUrl responseIdentity;
                 QElapsedTimer speedWindow;
                 qint64 speedWindowBytes = 0;
 
@@ -398,42 +577,56 @@ DownloadResult DownloadService::download(
                     headersPrepared = true;
 
                     const QUrl responseUrl = reply->url().adjusted(QUrl::RemoveFragment);
-                    if (status == 200) {
-                        if (offset > 0) {
-                            if (!resetPart(part)) {
-                                ioFailure = true;
-                                reply->abort();
-                                return;
-                            }
-                            received = 0;
-                        } else if (!part.isOpen()) {
-                            if (!resetPart(part)) {
-                                ioFailure = true;
-                                reply->abort();
-                                return;
-                            }
+                    if (status == 200 || status == 206) {
+                        if (!prepareResponseUrl(responseUrl, &state.metadata, &responseIdentity)) {
+                            invalidResponse = true;
+                            reply->abort();
+                            return;
                         }
-                        const QVariant lengthHeader = reply->header(QNetworkRequest::ContentLengthHeader);
-                        if (lengthHeader.isValid()) {
+                    }
+                    if (status == 200) {
+                        const bool lengthKnown = reply->hasRawHeader("Content-Length");
+                        qint64 responseLength = -1;
+                        if (lengthKnown) {
                             bool lengthOk = false;
-                            const qint64 contentLength = lengthHeader.toLongLong(&lengthOk);
-                            if (!lengthOk || contentLength < 0) {
+                            responseLength = reply->rawHeader("Content-Length").trimmed().toLongLong(&lengthOk);
+                            if (!lengthOk || responseLength < 0) {
                                 invalidResponse = true;
                                 reply->abort();
                                 return;
                             }
-                            responseTotal = contentLength;
                         }
-                        validator = responseValidator(reply);
-                        knownTotal = responseTotal;
-                        partialResponseUrl = responseUrl;
+                        removeFile(metadataPath);
+                        state.metadata = {};
+                        if (!part.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                            ioFailure = true;
+                            reply->abort();
+                            return;
+                        }
+                        received = 0;
+                        state.responseIdentity = responseIdentity;
+                        state.responseTotal.reset();
+                        if (lengthKnown)
+                            responseTotal = responseLength;
+                        state.responseTotal = responseTotal;
+                        const QByteArray responseTag = responseValidator(reply);
+                        state.metadata.sourceKey = sourceKey(source);
+                        state.metadata.totalBytes = responseTotal;
+                        state.metadata.validator = responseTag;
+                        state.metadata.expectedSha256 = expectedSha256.toLower();
+                        state.metadata.resourceUrl = responseIdentity;
+                        state.metadata.hasResourceUrl = responseIdentity.isValid();
+                        if (state.metadata.resumable())
+                            writeMetadata(metadataPath, state.metadata, cancelled);
                     } else if (status == 206) {
                         qint64 first = -1;
                         qint64 last = -1;
                         qint64 total = -1;
                         if (!parseContentRange(reply->rawHeader("Content-Range"), &first, &last, &total)
-                            || offset == 0 || first != offset || last != total - 1 || responseUrl != partialResponseUrl
-                            || !validatorMatches(reply, validator) || (knownTotal && *knownTotal != total)) {
+                            || offset == 0 || first != offset || last != total - 1
+                            || !validatorMatches(reply, state.metadata.validator)
+                            || !state.metadata.totalBytes || *state.metadata.totalBytes != total
+                            || !responseIdentity.isValid() || responseIdentity != state.metadata.resourceUrl) {
                             invalidResponse = true;
                             reply->abort();
                             return;
@@ -445,15 +638,18 @@ DownloadResult DownloadService::download(
                             return;
                         }
                         responseTotal = total;
-                        knownTotal = total;
-                        const QByteArray responseTag = responseValidator(reply);
-                        if (!responseTag.isEmpty())
-                            validator = responseTag;
+                        state.responseTotal = total;
+                    }
+                    if (status != 200 && status != 206) {
+                        state.metadata = {};
+                        state.responseIdentity = {};
+                        state.responseTotal.reset();
+                        removeFile(metadataPath);
                     }
                     if ((status == 200 || status == 206) && !part.isOpen()) {
                         const auto mode = offset > 0 && status == 206
                             ? QIODevice::WriteOnly | QIODevice::Append
-                            : QIODevice::WriteOnly;
+                            : QIODevice::WriteOnly | QIODevice::Truncate;
                         if (!part.open(mode)) {
                             ioFailure = true;
                             reply->abort();
@@ -534,8 +730,11 @@ DownloadResult DownloadService::download(
                 const auto finalUrl = reply->url();
                 reply->deleteLater();
 
-                if (wasCancelled || isCancelled(cancelled))
+                if (wasCancelled || isCancelled(cancelled)) {
+                    keepPartialOnExit = state.metadata.resumable()
+                        && QFileInfo::exists(partPath) && QFileInfo(partPath).size() > 0;
                     return fail(ErrorKind::Cancelled);
+                }
                 if (ioFailure)
                     return fail(ErrorKind::Io);
                 if (slowSpeedTriggered) {
@@ -544,17 +743,20 @@ DownloadResult DownloadService::download(
                     roundTransient = true;
                 } else if (invalidResponse) {
                     lastError = ErrorKind::Protocol;
-                    if (!resetPart(part))
-                        return fail(ErrorKind::Io);
-                    validator.clear();
-                    knownTotal.reset();
-                    partialResponseUrl.clear();
+                    removeFile(partPath);
+                    removeFile(metadataPath);
+                    state = TransferState{partPath, metadataPath, {}, {}, {}};
                     retrySameSource = true;
                 } else if (timedOut) {
                     lastError = ErrorKind::Timeout;
                     retrySameSource = true;
+                    if (offset > 0 && !state.metadata.resumable()) {
+                        removeFile(partPath);
+                        removeFile(metadataPath);
+                        state = TransferState{partPath, metadataPath, {}, {}, {}};
+                    }
                 } else if (status >= 200 && status < 300 && replyError == QNetworkReply::NoError
-                    && sourceIsSafe(finalUrl)
+                    && responseUrlIsSafe(finalUrl)
                     && (source.scheme() != QStringLiteral("https") || finalUrl.scheme() == QStringLiteral("https"))) {
                     if (status != 200 && status != 206) {
                         lastError = ErrorKind::Protocol;
@@ -562,6 +764,14 @@ DownloadResult DownloadService::download(
                     } else if (responseTotal.has_value() && received != *responseTotal) {
                         lastError = ErrorKind::Protocol;
                         retrySameSource = true;
+                    } else if (part.isOpen() && !part.flush()) {
+                        return fail(ErrorKind::Io);
+                    } else if (part.isOpen()) {
+                        part.close();
+                    }
+                    if (lastError == ErrorKind::Protocol && retrySameSource) {
+                        // The body ended early. Keep the validated partial file so
+                        // the next attempt can resume from the received offset.
                     } else if (!part.open(QIODevice::ReadOnly)) {
                         return fail(ErrorKind::Io);
                     } else {
@@ -578,11 +788,9 @@ DownloadResult DownloadService::download(
                                 if (actualHash.compare(expectedSha256.toLower(), Qt::CaseInsensitive) != 0) {
                                     integrityFailure = true;
                                     lastError = ErrorKind::Integrity;
-                                    if (!resetPart(part))
-                                        return fail(ErrorKind::Io);
-                                    validator.clear();
-                                    knownTotal.reset();
-                                    partialResponseUrl.clear();
+                                    removeFile(partPath);
+                                    removeFile(metadataPath);
+                                    state = TransferState{partPath, metadataPath, {}, {}, {}};
                                     break;
                                 }
                             }
@@ -590,6 +798,8 @@ DownloadResult DownloadService::download(
                                 return fail(ErrorKind::Cancelled);
                             if (!commitPart(part.fileName(), fullDestination, cancelled))
                                 return fail(isCancelled(cancelled) ? ErrorKind::Cancelled : ErrorKind::Io);
+                            removeFile(metadataPath);
+                            removeFile(partPath);
                             result.error = ErrorKind::None;
                             result.message.clear();
                             result.sourceIndex = sourceIndex;
@@ -600,13 +810,16 @@ DownloadResult DownloadService::download(
                     }
                 } else if (status == 416 && offset > 0) {
                     lastError = ErrorKind::Protocol;
-                    if (!resetPart(part))
-                        return fail(ErrorKind::Io);
-                    validator.clear();
-                    knownTotal.reset();
-                    partialResponseUrl.clear();
+                    removeFile(partPath);
+                    removeFile(metadataPath);
+                    state = TransferState{partPath, metadataPath, {}, {}, {}};
                     retrySameSource = true;
                 } else if (status != 0 && !(status >= 200 && status < 300 && replyError != QNetworkReply::NoError)) {
+                    if (status == 200 || status == 206)
+                        removeFile(metadataPath);
+                    state.metadata = {};
+                    state.responseIdentity = {};
+                    state.responseTotal.reset();
                     if (hasRetryableHttpStatus(status)) {
                         lastError = ErrorKind::Http;
                         retrySameSource = true;
@@ -625,14 +838,24 @@ DownloadResult DownloadService::download(
                         || replyError == QNetworkReply::ProxyTimeoutError
                         ? ErrorKind::Timeout : ErrorKind::Network;
                     retrySameSource = true;
+                    if (offset > 0 && !state.metadata.resumable()) {
+                        removeFile(partPath);
+                        removeFile(metadataPath);
+                        state = TransferState{partPath, metadataPath, {}, {}, {}};
+                    }
                 } else {
                     lastError = ErrorKind::Network;
                     retrySameSource = false;
                 }
 
-                if (retrySameSource && offset > 0 && validator.isEmpty()) {
-                    if (!resetPart(part))
-                        return fail(ErrorKind::Io);
+                if (retrySameSource && offset > 0 && !state.metadata.resumable()) {
+                    removeFile(partPath);
+                    removeFile(metadataPath);
+                    state = TransferState{partPath, metadataPath, {}, {}, {}};
+                }
+                if (!retrySameSource && !state.metadata.resumable()) {
+                    removeFile(partPath);
+                    removeFile(metadataPath);
                 }
                 if (!retrySameSource)
                     break;
@@ -971,6 +1194,39 @@ bool MirrorRouter::isValidCustomMirror(const QUrl& url)
     return route_detail::safeHttpsUrl(url);
 }
 
+QVector<Source> MirrorRouter::sources(const QString& channel, const QString& choice)
+{
+    return route_detail::optionsFor(channel, choice, {});
+}
+
+QJsonObject MirrorRouter::configuredChoices(const QJsonObject& network)
+{
+    const QJsonValue saved = network.value(QStringLiteral("Mirrors"));
+    if (saved.isObject())
+        return saved.toObject();
+    if (network.value(QStringLiteral("mirrors")).isObject())
+        return network.value(QStringLiteral("mirrors")).toObject();
+
+    // Older launchers only stored the individual addresses. Read them without
+    // modifying the settings file until the user saves a mirror preference.
+    QJsonObject choices;
+    const auto inherit = [&](const QString& channel, QString key) {
+        QJsonValue value = network.value(key);
+        if (value.isUndefined()) {
+            key[0] = key.front().toLower();
+            value = network.value(key);
+        }
+        const QUrl url = QUrl(value.toString(), QUrl::StrictMode).adjusted(QUrl::StripTrailingSlash);
+        if (isValidCustomMirror(url) && url != route_detail::officialSource(channel).url)
+            choices.insert(channel, url.toString(QUrl::FullyEncoded));
+    };
+    inherit(QStringLiteral("pip"), QStringLiteral("PipIndexUrl"));
+    inherit(QStringLiteral("models"), QStringLiteral("HuggingFaceEndpoint"));
+    for (const auto& channel : {QStringLiteral("git"), QStringLiteral("plugins"), QStringLiteral("kernel")})
+        inherit(channel, QStringLiteral("GitMirrorPrefix"));
+    return choices;
+}
+
 QVector<Source> MirrorRouter::catalog(const QString& channel)
 {
     const auto source = [](const char* key, const char* name, const char* url) {
@@ -1094,7 +1350,7 @@ ProbeResult MirrorRouter::probe(const QString& requestedChannel, const Source& s
     QNetworkAccessManager manager;
     manager.setProxy(proxy);
     QNetworkRequest request(target);
-    request.setRawHeader("User-Agent", "ChuangJie-Launcher/0.7");
+    request.setRawHeader("User-Agent", "ChuangJie-Launcher/0.9.3");
     if (route_detail::isGitChannel(channel))
         request.setRawHeader("Git-Protocol", "version=2");
     const bool binary = target.path().endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive)
@@ -1121,7 +1377,7 @@ ProbeResult MirrorRouter::probe(const QString& requestedChannel, const Source& s
         if (!wheel)
             return result;
         QNetworkRequest wheelRequest(*wheel);
-        wheelRequest.setRawHeader("User-Agent", "ChuangJie-Launcher/0.7");
+        wheelRequest.setRawHeader("User-Agent", "ChuangJie-Launcher/0.9.3");
         wheelRequest.setRawHeader("Range", "bytes=0-65535");
         const auto downloaded = route_detail::fetch(manager, wheelRequest,
             route_detail::kWheelSampleBytes, timeout, cancelled);

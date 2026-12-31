@@ -8,6 +8,7 @@
 #include <QString>
 #include <QVector>
 
+#include <atomic>
 #include <functional>
 #include <optional>
 
@@ -117,6 +118,8 @@ public:
         AiProviderConfig* config);
     static AiError merge(const AiSettings& existing, const QVector<QJsonObject>& inputs,
         const QString& defaultId, AiSettings* merged);
+    static AiError reusePreviousKey(const QJsonObject& input, const AiProviderConfig* previous,
+        AiProviderConfig* config);
     static AiError resolveEndpoint(const QString& apiBase, QString* endpoint);
     static AiError resolveModelsEndpoint(const QString& apiBase, QString* endpoint);
     static AiError normalizeMessages(const QVector<AiChatMessage>& messages,
@@ -143,8 +146,10 @@ public:
     AiError save(const AiSettings& settings);
     AiError saveMerged(const QVector<QJsonObject>& inputs, const QString& defaultId,
         AiSettings* committed, QJsonObject* view);
-    AiError testConnection(const AiProviderConfig& probe, AiRequestOutcome* outcome) const;
-    AiError listModels(const AiProviderConfig& probe, AiRequestOutcome* outcome) const;
+    AiError testConnection(const AiProviderConfig& probe, AiRequestOutcome* outcome,
+        std::atomic_bool* cancel = nullptr) const;
+    AiError listModels(const AiProviderConfig& probe, AiRequestOutcome* outcome,
+        std::atomic_bool* cancel = nullptr) const;
 
     void setProxy(const QNetworkProxy& proxy) { proxy_ = proxy; }
     void setRequestHandlerForTests(std::function<AiError(const QString&, const QByteArray&,
@@ -157,7 +162,7 @@ private:
     friend class AiService;
     AiError performRequest(const QByteArray& method, const QString& url,
         const QByteArray& body, const QString& apiKey, int timeoutSeconds,
-        QByteArray* responseBody, int* statusCode) const;
+        QByteArray* responseBody, int* statusCode, std::atomic_bool* cancel = nullptr) const;
     AiError readDocument(AiSettings* settings, QJsonObject* root, bool* exists) const;
 
     QString settingsPath_;
@@ -169,6 +174,9 @@ private:
 class AiAgentStore final {
 public:
     explicit AiAgentStore(const QString& installationRoot);
+    // Explicit data root for installations that keep user data outside the
+    // portable installation directory. The AI workspace lives in <dataRoot>/ai.
+    AiAgentStore(const QString& installationRoot, const QString& dataRoot);
 
     QString storageDirectory() const { return storageDirectory_; }
     QString workspacePath() const;
@@ -202,10 +210,17 @@ public:
     AiError readConfigs(QJsonObject* result) const;
     AiError saveConfigs(const QJsonObject& payload, QJsonObject* result);
     AiError listModels(const QJsonObject& payload, QJsonObject* result) const;
+    AiError listModels(const QJsonObject& payload, QJsonObject* result,
+        std::atomic_bool* cancel) const;
     AiError testConfig(const QJsonObject& payload, QJsonObject* result) const;
     AiError chat(const QJsonObject& payload, QJsonObject* result) const;
+    AiError testConfig(const QJsonObject& payload, QJsonObject* result,
+        std::atomic_bool* cancel) const;
+    AiError chat(const QJsonObject& payload, QJsonObject* result,
+        std::atomic_bool* cancel) const;
     AiError chatWithProvider(const AiProviderConfig& config, const QVector<AiChatMessage>& messages,
-        const QString& templatePrompt, AiRequestOutcome* outcome) const;
+        const QString& templatePrompt, AiRequestOutcome* outcome,
+        std::atomic_bool* cancel = nullptr) const;
     AiError recordUsage(const QString& conversationId, const AiRequestOutcome& outcome) const;
     AiError usageStats(const QString& conversationId, AiUsageStats* stats) const;
 
@@ -216,7 +231,8 @@ private:
     AiError resolveProvider(const QJsonObject& payload, AiProviderConfig* provider,
         bool allowFallback) const;
     AiError requestChat(const AiProviderConfig& config, const QVector<AiChatMessage>& messages,
-        const QString& templatePrompt, AiRequestOutcome* outcome) const;
+        const QString& templatePrompt, AiRequestOutcome* outcome,
+        std::atomic_bool* cancel) const;
 
     AiSettingsStore store_;
 };

@@ -25,6 +25,7 @@ namespace cj::ai {
 namespace {
 
 constexpr qint64 MaxRequestBodyBytes = 256 * 1024;
+constexpr qint64 MaxLocalStorageImportBytes = 16LL * 1024 * 1024;
 
 AiError failure(const QString& code, const QString& message)
 {
@@ -207,7 +208,10 @@ AiError validateConversation(const AiConversation& conversation)
         return failure(QStringLiteral("invalid_content"), QStringLiteral("会话标题过长。"));
     if (conversation.messages.isEmpty())
         return failure(QStringLiteral("invalid_content"), QStringLiteral("会话至少需要一条消息。"));
+    if (conversation.messages.size() > AiPolicy::MaxConversationMessages)
+        return failure(QStringLiteral("invalid_content"), QStringLiteral("单个会话最多保留 100 条消息。"));
     QSet<QString> ids;
+    qsizetype totalLength = 0;
     for (const AiConversationMessage& message : conversation.messages) {
         if (message.id.trimmed().isEmpty() || message.id.size() > 160 || ids.contains(message.id))
             return failure(QStringLiteral("invalid_content"), QStringLiteral("会话消息标识无效。"));
@@ -219,6 +223,9 @@ AiError validateConversation(const AiConversation& conversation)
             return failure(QStringLiteral("invalid_content"), QStringLiteral("会话消息不能为空。"));
         if (message.content.size() > AiPolicy::MaxConversationMessageLength)
             return failure(QStringLiteral("invalid_content"), QStringLiteral("单条会话消息不能超过 20000 个字符。"));
+        totalLength += message.content.size();
+        if (totalLength > AiPolicy::MaxConversationContextLength)
+            return failure(QStringLiteral("invalid_content"), QStringLiteral("单个会话消息总长度不能超过 200000 个字符。"));
     }
     return {};
 }
@@ -289,6 +296,11 @@ AiError AiPolicy::merge(const AiSettings& existing, const QVector<QJsonObject>& 
         AiProviderConfig config;
         if (auto error = materialize(input, old, &config); !error.ok)
             return error;
+        if (auto error = reusePreviousKey(input, old, &config); !error.ok)
+            return error;
+        const QJsonValue rawKey = jsonValue(input, QStringLiteral("apiKey"));
+        if (old && rawKey.isString() && rawKey.toString().trimmed().isEmpty())
+            config.apiKey.clear();
         if (ids.contains(config.id))
             return failure(QStringLiteral("invalid_content"), QStringLiteral("AI 配置标识重复。"));
         ids.insert(config.id);
@@ -304,6 +316,31 @@ AiError AiPolicy::merge(const AiSettings& existing, const QVector<QJsonObject>& 
     else if (firstEnabled != result.configs.cend())
         result.defaultId = firstEnabled->id;
     *merged = std::move(result);
+    return {};
+}
+
+AiError AiPolicy::reusePreviousKey(const QJsonObject& input, const AiProviderConfig* previous,
+    AiProviderConfig* config)
+{
+    if (!previous || !config)
+        return {};
+    const QJsonValue keyValue = jsonValue(input, QStringLiteral("apiKey"));
+    // Explicitly sending any string (including empty, which clears the old key)
+    // replaces the stored value and never falls back to the previous key.
+    if (keyValue.isString())
+        return {};
+    if (!keyValue.isUndefined() && !keyValue.isNull())
+        return {};
+    if (previous->apiKey.trimmed().isEmpty())
+        return {};
+    QString currentEndpoint;
+    QString previousEndpoint;
+    const bool currentValid = AiPolicy::resolveEndpoint(config->apiBase, &currentEndpoint).ok;
+    const bool previousValid = AiPolicy::resolveEndpoint(previous->apiBase, &previousEndpoint).ok;
+    if (!currentValid || !previousValid
+        || QUrl(currentEndpoint) != QUrl(previousEndpoint))
+        return failure(QStringLiteral("invalid_content"),
+            QStringLiteral("API 地址已更改，请填写此服务的 API 密钥后再保存或测试。"));
     return {};
 }
 
@@ -743,10 +780,12 @@ AiError AiSettingsStore::saveMerged(const QVector<QJsonObject>& inputs, const QS
 
 AiError AiSettingsStore::performRequest(const QByteArray& method, const QString& url,
     const QByteArray& body, const QString& apiKey, int timeoutSeconds,
-    QByteArray* responseBody, int* statusCode) const
+    QByteArray* responseBody, int* statusCode, std::atomic_bool* cancel) const
 {
     if (body.size() > MaxRequestBodyBytes)
         return failure(QStringLiteral("invalid_arguments"), QStringLiteral("AI 请求超过 256 KiB 上限。"));
+    if (cancel && cancel->load(std::memory_order_relaxed))
+        return failure(QStringLiteral("cancelled"), QStringLiteral("AI 请求已取消。"));
     if (requestHandler_) {
         QString errorText;
         return requestHandler_(QString::fromLatin1(method), body, responseBody, statusCode,
@@ -758,7 +797,7 @@ AiError AiSettingsStore::performRequest(const QByteArray& method, const QString&
     QNetworkRequest request{QUrl(url)};
     request.setRawHeader("Accept", "application/json");
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    request.setRawHeader("User-Agent", "ChuangJie-Launcher/0.9.2");
+    request.setRawHeader("User-Agent", "ChuangJie-Launcher/0.9.3");
     if (!apiKey.trimmed().isEmpty())
         request.setRawHeader("Authorization", QByteArrayLiteral("Bearer ") + apiKey.trimmed().toUtf8());
 
@@ -772,23 +811,42 @@ AiError AiSettingsStore::performRequest(const QByteArray& method, const QString&
 
     QEventLoop loop;
     QTimer timer;
+    QTimer cancelPoll;
     timer.setSingleShot(true);
     bool timedOut = false;
+    bool wasCancelled = false;
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
     QObject::connect(&timer, &QTimer::timeout, &loop, [&]() {
         timedOut = true;
         reply->abort();
         loop.quit();
     });
+    if (cancel) {
+        cancelPoll.setInterval(50);
+        QObject::connect(&cancelPoll, &QTimer::timeout, &loop, [&]() {
+            if (cancel->load(std::memory_order_relaxed)) {
+                wasCancelled = true;
+                reply->abort();
+                loop.quit();
+            }
+        });
+        cancelPoll.start();
+    }
     timer.start(std::max(1, timeoutSeconds) * 1000);
     loop.exec();
+    cancelPoll.stop();
+    timer.stop();
 
     *responseBody = reply->readAll();
     *statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QNetworkReply::NetworkError networkError = reply->error();
-    const QString errorText = timedOut ? QStringLiteral("请求超时")
-        : (networkError == QNetworkReply::NoError ? QString() : reply->errorString());
+    const QString errorText = wasCancelled
+        ? QStringLiteral("请求已取消")
+        : (timedOut ? QStringLiteral("请求超时")
+                    : (networkError == QNetworkReply::NoError ? QString() : reply->errorString()));
     reply->deleteLater();
+    if (wasCancelled)
+        return failure(QStringLiteral("cancelled"), QStringLiteral("AI 请求已取消。"));
     if (timedOut)
         return failure(QStringLiteral("timeout"), QStringLiteral("请求超时"));
     if (networkError != QNetworkReply::NoError && *statusCode == 0)
@@ -797,7 +855,8 @@ AiError AiSettingsStore::performRequest(const QByteArray& method, const QString&
     return {};
 }
 
-AiError AiSettingsStore::testConnection(const AiProviderConfig& probe, AiRequestOutcome* outcome) const
+AiError AiSettingsStore::testConnection(const AiProviderConfig& probe, AiRequestOutcome* outcome,
+    std::atomic_bool* cancel) const
 {
     if (outcome)
         *outcome = {};
@@ -825,7 +884,7 @@ AiError AiSettingsStore::testConnection(const AiProviderConfig& probe, AiRequest
     AiRequestOutcome local;
     if (auto error = performRequest(QByteArrayLiteral("POST"), endpoint,
             QJsonDocument(body).toJson(QJsonDocument::Compact), config.apiKey,
-            config.timeout, &responseBody, &status); !error.ok) {
+            config.timeout, &responseBody, &status, cancel); !error.ok) {
         local.error = AiPolicy::redact(error.message, config.apiKey);
         local.elapsedMs = timer.elapsed();
         if (outcome)
@@ -889,7 +948,8 @@ AiError AiSettingsStore::testConnection(const AiProviderConfig& probe, AiRequest
     return {};
 }
 
-AiError AiSettingsStore::listModels(const AiProviderConfig& probe, AiRequestOutcome* outcome) const
+AiError AiSettingsStore::listModels(const AiProviderConfig& probe, AiRequestOutcome* outcome,
+    std::atomic_bool* cancel) const
 {
     if (outcome)
         *outcome = {};
@@ -902,7 +962,7 @@ AiError AiSettingsStore::listModels(const AiProviderConfig& probe, AiRequestOutc
     int status = 0;
     AiRequestOutcome local;
     if (auto error = performRequest(QByteArrayLiteral("GET"), endpoint, {},
-            probe.apiKey, probe.timeout, &responseBody, &status); !error.ok) {
+            probe.apiKey, probe.timeout, &responseBody, &status, cancel); !error.ok) {
         local.error = AiPolicy::redact(error.message, probe.apiKey);
         local.elapsedMs = timer.elapsed();
         if (outcome)
@@ -967,6 +1027,13 @@ AiError AiSettingsStore::listModels(const AiProviderConfig& probe, AiRequestOutc
 
 AiAgentStore::AiAgentStore(const QString& installationRoot)
     : storageDirectory_(QDir(QFileInfo(installationRoot).absoluteFilePath()).filePath(QStringLiteral("data/ai")))
+{
+}
+
+AiAgentStore::AiAgentStore(const QString& installationRoot, const QString& dataRoot)
+    : storageDirectory_(dataRoot.trimmed().isEmpty()
+            ? QDir(QFileInfo(installationRoot).absoluteFilePath()).filePath(QStringLiteral("data/ai"))
+            : QDir(QFileInfo(dataRoot).absoluteFilePath()).filePath(QStringLiteral("ai")))
 {
 }
 
@@ -1112,6 +1179,12 @@ AiError AiAgentStore::appendMessage(const QString& conversationId, const QJsonOb
         [&](const AiConversation& item) { return item.id == conversationId; });
     if (found == workspace.conversations.end())
         return failure(QStringLiteral("not_found"), QStringLiteral("会话不存在。"));
+    const QString messageId = jsonString(message, QStringLiteral("id")).trimmed();
+    if (!messageId.isEmpty() && std::any_of(found->messages.cbegin(), found->messages.cend(),
+            [&](const AiConversationMessage& item) { return item.id == messageId; })) {
+        *conversation = *found;
+        return {};
+    }
     QJsonObject conversationObject = AiPolicy::conversationToJson(*found);
     QJsonArray messages = jsonValue(conversationObject, QStringLiteral("messages")).toArray();
     messages.append(message);
@@ -1214,6 +1287,10 @@ AiError AiAgentStore::deleteTemplate(const QString& id, bool* removed) const
 
 AiError AiAgentStore::importLocalStorage(const QJsonObject& payload, QJsonObject* result) const
 {
+    if (!result)
+        return failure(QStringLiteral("invalid_arguments"), QStringLiteral("导入结果目标为空。"));
+    if (QJsonDocument(payload).toJson(QJsonDocument::Compact).size() > MaxLocalStorageImportBytes)
+        return failure(QStringLiteral("invalid_content"), QStringLiteral("旧版 localStorage 数据超过 16 MiB 上限。"));
     AiWorkspace workspace;
     if (auto error = loadWorkspace(&workspace); !error.ok)
         return error;
@@ -1224,6 +1301,7 @@ AiError AiAgentStore::importLocalStorage(const QJsonObject& payload, QJsonObject
     int importedConversations = 0;
     int importedTemplates = 0;
     int skipped = 0;
+    QString requestedActiveId;
     const QJsonValue workspaceRaw = jsonValue(payload, QStringLiteral("workspace"));
     if (workspaceRaw.isString()) {
         const QJsonDocument document = QJsonDocument::fromJson(workspaceRaw.toString().toUtf8());
@@ -1250,9 +1328,7 @@ AiError AiAgentStore::importLocalStorage(const QJsonObject& payload, QJsonObject
                     ++importedConversations;
                 }
             }
-            const QString activeId = jsonString(document.object(), QStringLiteral("activeId"));
-            if (workspace.activeId.isEmpty() && !activeId.isEmpty())
-                workspace.activeId = activeId;
+            requestedActiveId = jsonString(document.object(), QStringLiteral("activeId"));
         }
     } else if (workspaceRaw.isObject()) {
         const QJsonObject object = workspaceRaw.toObject();
@@ -1278,6 +1354,7 @@ AiError AiAgentStore::importLocalStorage(const QJsonObject& payload, QJsonObject
                 ++importedConversations;
             }
         }
+        requestedActiveId = jsonString(object, QStringLiteral("activeId"));
     }
 
     const QJsonValue templatesRaw = jsonValue(payload, QStringLiteral("templates"));
@@ -1308,6 +1385,11 @@ AiError AiAgentStore::importLocalStorage(const QJsonObject& payload, QJsonObject
         templates.append(std::move(promptTemplate));
         ++importedTemplates;
     }
+
+    if (workspace.activeId.isEmpty() && !requestedActiveId.isEmpty()
+        && std::any_of(workspace.conversations.cbegin(), workspace.conversations.cend(),
+            [&](const AiConversation& item) { return item.id == requestedActiveId; }))
+        workspace.activeId = requestedActiveId;
 
     if (auto error = saveWorkspace(workspace); !error.ok)
         return error;
@@ -1430,6 +1512,12 @@ AiError AiService::resolveProvider(const QJsonObject& payload, AiProviderConfig*
 
 AiError AiService::listModels(const QJsonObject& payload, QJsonObject* result) const
 {
+    return listModels(payload, result, nullptr);
+}
+
+AiError AiService::listModels(const QJsonObject& payload, QJsonObject* result,
+    std::atomic_bool* cancel) const
+{
     const QJsonValue configValue = jsonValue(payload, QStringLiteral("config"));
     if (!configValue.isObject())
         return failure(QStringLiteral("invalid_content"), QStringLiteral("AI 模型列表请求格式无效。"));
@@ -1444,18 +1532,15 @@ AiError AiService::listModels(const QJsonObject& payload, QJsonObject* result) c
     AiProviderConfig config;
     if (auto error = AiPolicy::materialize(input, previous, &config); !error.ok)
         return error;
-    if (jsonString(input, QStringLiteral("apiKey")).trimmed().isEmpty() && previous
-        && !previous->apiKey.trimmed().isEmpty()) {
-        QString currentEndpoint;
-        QString previousEndpoint;
-        if (AiPolicy::resolveModelsEndpoint(config.apiBase, &currentEndpoint).ok
-            && AiPolicy::resolveModelsEndpoint(previous->apiBase, &previousEndpoint).ok
-            && currentEndpoint.compare(previousEndpoint, Qt::CaseInsensitive) != 0)
-            return failure(QStringLiteral("invalid_content"),
-                QStringLiteral("API 地址已更改，请填写此服务的 API 密钥后获取模型。"));
-    }
+    if (auto error = AiPolicy::reusePreviousKey(input, previous, &config); !error.ok)
+        return error;
+    const QJsonValue rawKey = jsonValue(input, QStringLiteral("apiKey"));
+    if (previous && rawKey.isString() && rawKey.toString().trimmed().isEmpty())
+        config.apiKey.clear();
+    if (cancel && cancel->load(std::memory_order_relaxed))
+        return failure(QStringLiteral("cancelled"), QStringLiteral("AI 请求已取消。"));
     AiRequestOutcome outcome;
-    const AiError error = store_.listModels(config, &outcome);
+    const AiError error = store_.listModels(config, &outcome, cancel);
     *result = QJsonObject{
         {QStringLiteral("ok"), error.ok},
         {QStringLiteral("models"), [&]() {
@@ -1472,6 +1557,12 @@ AiError AiService::listModels(const QJsonObject& payload, QJsonObject* result) c
 
 AiError AiService::testConfig(const QJsonObject& payload, QJsonObject* result) const
 {
+    return testConfig(payload, result, nullptr);
+}
+
+AiError AiService::testConfig(const QJsonObject& payload, QJsonObject* result,
+    std::atomic_bool* cancel) const
+{
     const QJsonValue configValue = jsonValue(payload, QStringLiteral("config"));
     if (!configValue.isObject())
         return failure(QStringLiteral("invalid_content"), QStringLiteral("AI 测试配置格式无效。"));
@@ -1486,8 +1577,10 @@ AiError AiService::testConfig(const QJsonObject& payload, QJsonObject* result) c
     AiProviderConfig probe;
     if (auto error = AiPolicy::materialize(input, previous, &probe); !error.ok)
         return error;
+    if (auto error = AiPolicy::reusePreviousKey(input, previous, &probe); !error.ok)
+        return error;
     AiRequestOutcome outcome;
-    const AiError error = store_.testConnection(probe, &outcome);
+    const AiError error = store_.testConnection(probe, &outcome, cancel);
     *result = QJsonObject{
         {QStringLiteral("ok"), error.ok},
         {QStringLiteral("message"), error.ok ? QStringLiteral("测试成功")
@@ -1498,7 +1591,7 @@ AiError AiService::testConfig(const QJsonObject& payload, QJsonObject* result) c
 }
 
 AiError AiService::requestChat(const AiProviderConfig& config, const QVector<AiChatMessage>& messages,
-    const QString& templatePrompt, AiRequestOutcome* outcome) const
+    const QString& templatePrompt, AiRequestOutcome* outcome, std::atomic_bool* cancel) const
 {
     *outcome = {};
     const QString model = config.model.trimmed();
@@ -1544,7 +1637,7 @@ AiError AiService::requestChat(const AiProviderConfig& config, const QVector<AiC
     QByteArray responseBody;
     int status = 0;
     if (auto error = store_.performRequest(QByteArrayLiteral("POST"), endpoint, bodyBytes,
-            config.apiKey, config.timeout, &responseBody, &status); !error.ok) {
+            config.apiKey, config.timeout, &responseBody, &status, cancel); !error.ok) {
         outcome->error = AiPolicy::redact(error.message, config.apiKey);
         outcome->elapsedMs = timer.elapsed();
         return failure(QStringLiteral("network_error"), outcome->error);
@@ -1596,12 +1689,18 @@ AiError AiService::requestChat(const AiProviderConfig& config, const QVector<AiC
 }
 
 AiError AiService::chatWithProvider(const AiProviderConfig& config, const QVector<AiChatMessage>& messages,
-    const QString& templatePrompt, AiRequestOutcome* outcome) const
+    const QString& templatePrompt, AiRequestOutcome* outcome, std::atomic_bool* cancel) const
 {
-    return requestChat(config, messages, templatePrompt, outcome);
+    return requestChat(config, messages, templatePrompt, outcome, cancel);
 }
 
 AiError AiService::chat(const QJsonObject& payload, QJsonObject* result) const
+{
+    return chat(payload, result, nullptr);
+}
+
+AiError AiService::chat(const QJsonObject& payload, QJsonObject* result,
+    std::atomic_bool* cancel) const
 {
     AiProviderConfig provider;
     if (auto error = resolveProvider(payload, &provider, true); !error.ok)
@@ -1626,7 +1725,7 @@ AiError AiService::chat(const QJsonObject& payload, QJsonObject* result) const
         return failure(QStringLiteral("invalid_content"), QStringLiteral("提示词模板格式无效。"));
     const QString templatePrompt = templateValue.isString() ? templateValue.toString() : QString();
     AiRequestOutcome outcome;
-    const AiError error = requestChat(provider, normalized, templatePrompt, &outcome);
+    const AiError error = requestChat(provider, normalized, templatePrompt, &outcome, cancel);
     *result = QJsonObject{
         {QStringLiteral("ok"), error.ok},
         {QStringLiteral("content"), outcome.content},

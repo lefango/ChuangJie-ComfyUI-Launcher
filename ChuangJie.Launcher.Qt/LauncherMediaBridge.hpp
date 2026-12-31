@@ -15,7 +15,8 @@ class LauncherMediaBridge final : public QObject
     QML_ANONYMOUS
 
 public:
-    explicit LauncherMediaBridge(QString dataRoot, QObject* parent = nullptr);
+    LauncherMediaBridge(QString installationRoot, QString imageLibraryRoot,
+                        QObject* parent = nullptr);
 
     Q_INVOKABLE QUrl resolveUrl(const QString& virtualUrl) const;
     Q_INVOKABLE QString resolveLocalPath(const QString& virtualUrl) const;
@@ -25,7 +26,7 @@ public:
 
 private:
     [[nodiscard]] QString resolve(const QString& virtualUrl) const;
-    [[nodiscard]] QString installationRoot() const;
 
-    QString m_dataRoot;
+    QString m_installationRoot;
+    QString m_imageLibraryRoot;
 };

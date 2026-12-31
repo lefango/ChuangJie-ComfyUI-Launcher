@@ -34,6 +34,7 @@ struct ShareServiceOptions {
     QDateTime fixedTime;
     PreviewConverter preview;
     ShareLibraryPort library;
+    bool allowLocalUrls = false;
 };
 
 struct ShareResultEvent {
@@ -60,6 +61,7 @@ public:
 
     ShareResultEvent dispatch(const QString& requestId, const QString& action, const QJsonObject& body);
     QJsonObject listState() const;
+    QUrl publicOrigin() const;
 
     QString defaultStaticDirectory() const;
 

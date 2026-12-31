@@ -9,7 +9,19 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QLockFile>
+#include <QPointer>
 #include <QSaveFile>
+#include <QTemporaryDir>
+#include <QTimer>
+#include <QWindow>
+
+#include <windows.h>
+#include <WebView2.h>
+#include <wrl.h>
+
+#include <functional>
+#include <string_view>
+#include <utility>
 
 namespace {
 
@@ -17,11 +29,171 @@ constexpr qsizetype kMaximumValueBytes = 2 * 1024 * 1024;
 constexpr qsizetype kMaximumStoreBytes = 8 * 1024 * 1024;
 constexpr qsizetype kMaximumImportBytes = 16 * 1024 * 1024;
 
+using Microsoft::WRL::Callback;
+using Microsoft::WRL::ComPtr;
+
+constexpr auto kMigrationHost = L"launcher.local";
+constexpr auto kMigrationPage = L"https://launcher.local/agents-storage-migration.html";
+
+class LegacyAgentRead final : public QObject
+{
+public:
+    LegacyAgentRead(QObject* parent, std::function<void(QVariantMap)> complete)
+        : QObject(parent), m_complete(std::move(complete)) {}
+
+    ~LegacyAgentRead() override
+    {
+        if (m_controller) m_controller->Close();
+    }
+
+    void start(const QString& profile)
+    {
+        QFile document(m_directory.filePath(QStringLiteral("agents-storage-migration.html")));
+        constexpr QByteArrayView html = R"HTML(<!doctype html><meta charset=utf-8>
+<meta http-equiv=Content-Security-Policy content="default-src 'none'">)HTML";
+        if (!m_directory.isValid() || !document.open(QIODevice::WriteOnly)
+            || document.write(html.data(), html.size()) != html.size() || !document.flush()) {
+            finish(QStringLiteral("无法为旧版智能体数据准备本地读取页面。"));
+            return;
+        }
+        document.close();
+
+        QTimer::singleShot(15000, this, [this] { finish(QStringLiteral("读取旧版智能体数据超时。")); });
+        const auto path = QDir::toNativeSeparators(profile).toStdWString();
+        const QPointer<LegacyAgentRead> self(this);
+        const HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, path.c_str(), nullptr,
+            Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+                [self](HRESULT result, ICoreWebView2Environment* environment) -> HRESULT {
+                    if (!self || !self->m_complete) return S_OK;
+                    if (FAILED(result) || !environment) {
+                        self->finish(QStringLiteral("无法打开旧版 WebView2 数据目录。"));
+                        return S_OK;
+                    }
+                    const HRESULT hr = environment->CreateCoreWebView2Controller(
+                        reinterpret_cast<HWND>(self->m_window.winId()),
+                        Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+                            [self](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
+                                if (!self || !self->m_complete) {
+                                    if (controller) controller->Close();
+                                    return S_OK;
+                                }
+                                if (FAILED(result) || !controller) {
+                                    self->finish(QStringLiteral("无法创建旧版智能体数据读取窗口。"));
+                                    return S_OK;
+                                }
+                                self->openPage(controller);
+                                return S_OK;
+                            }).Get());
+                    if (FAILED(hr)) self->finish(QStringLiteral("无法打开旧版智能体数据读取窗口。"));
+                    return S_OK;
+                }).Get());
+        if (FAILED(hr)) finish(QStringLiteral("无法启动 WebView2 读取旧版智能体数据。"));
+    }
+
+private:
+    void openPage(ICoreWebView2Controller* controller)
+    {
+        m_controller = controller;
+        controller->put_IsVisible(FALSE);
+        ComPtr<ICoreWebView2> view;
+        if (FAILED(controller->get_CoreWebView2(&view))) {
+            finish(QStringLiteral("无法打开旧版智能体数据读取页面。"));
+            return;
+        }
+        ComPtr<ICoreWebView2_3> virtualHost;
+        const auto path = QDir::toNativeSeparators(m_directory.path()).toStdWString();
+        if (FAILED(view.As(&virtualHost)) || FAILED(virtualHost->SetVirtualHostNameToFolderMapping(
+                kMigrationHost, path.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY))) {
+            finish(QStringLiteral("无法映射旧版智能体数据读取页面。"));
+            return;
+        }
+        const QPointer<LegacyAgentRead> self(this);
+        EventRegistrationToken navigationToken{}, completedToken{};
+        const HRESULT navigation = view->add_NavigationStarting(
+            Callback<ICoreWebView2NavigationStartingEventHandler>(
+                [](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+                    LPWSTR uri = nullptr;
+                    args->get_Uri(&uri);
+                    const bool allowed = uri && std::wstring_view(uri) == kMigrationPage;
+                    CoTaskMemFree(uri);
+                    return args->put_Cancel(allowed ? FALSE : TRUE);
+                }).Get(), &navigationToken);
+        const HRESULT completed = view->add_NavigationCompleted(
+            Callback<ICoreWebView2NavigationCompletedEventHandler>(
+                [self](ICoreWebView2* view, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
+                    if (!self || !self->m_complete) return S_OK;
+                    BOOL ok = FALSE;
+                    args->get_IsSuccess(&ok);
+                    if (ok) self->readStorage(view);
+                    else self->finish(QStringLiteral("旧版智能体数据读取页面加载失败。"));
+                    return S_OK;
+                }).Get(), &completedToken);
+        if (FAILED(navigation) || FAILED(completed) || FAILED(view->Navigate(kMigrationPage)))
+            finish(QStringLiteral("无法加载旧版智能体数据读取页面。"));
+    }
+
+    void readStorage(ICoreWebView2* view)
+    {
+        constexpr auto script = LR"JS((() => {
+            if (location.href !== 'https://launcher.local/agents-storage-migration.html') return null;
+            const workspace = localStorage.getItem('chuangjie.agents.workspace.v1');
+            const templates = localStorage.getItem('chuangjie.agents.prompt-templates.v1');
+            return { workspace: workspace === null ? null : JSON.parse(workspace),
+                     templates: templates === null ? null : JSON.parse(templates) };
+        })())JS";
+        const QPointer<LegacyAgentRead> self(this);
+        const HRESULT hr = view->ExecuteScript(script,
+            Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+                [self](HRESULT result, LPCWSTR json) -> HRESULT {
+                    if (!self || !self->m_complete) return S_OK;
+                    if (FAILED(result) || !json) {
+                        self->finish(QStringLiteral("读取旧版浏览器存储失败。"));
+                        return S_OK;
+                    }
+                    const QByteArray bytes = QString::fromWCharArray(json).toUtf8();
+                    if (bytes.size() > kMaximumImportBytes) {
+                        self->finish(QStringLiteral("旧版智能体数据超过 16 MiB 导入上限。"));
+                        return S_OK;
+                    }
+                    const auto data = QJsonDocument::fromJson(bytes);
+                    if (!data.isObject()) {
+                        self->finish(QStringLiteral("旧版智能体数据格式无效。"));
+                        return S_OK;
+                    }
+                    self->finish({}, data.object().toVariantMap());
+                    return S_OK;
+                }).Get());
+        if (FAILED(hr)) finish(QStringLiteral("读取旧版浏览器存储失败。"));
+    }
+
+    void finish(const QString& error, QVariantMap data = {})
+    {
+        if (!m_complete) return;
+        auto complete = std::exchange(m_complete, {});
+        data.insert(QStringLiteral("ok"), error.isEmpty());
+        if (!error.isEmpty()) data.insert(QStringLiteral("error"), error);
+        QTimer::singleShot(0, this, [this, complete = std::move(complete), data = std::move(data)] {
+            if (m_controller) {
+                m_controller->Close();
+                m_controller.Reset();
+            }
+            complete(data);
+            deleteLater();
+        });
+    }
+
+    QTemporaryDir m_directory;
+    QWindow m_window;
+    ComPtr<ICoreWebView2Controller> m_controller;
+    std::function<void(QVariantMap)> m_complete;
+};
+
 const QStringList& whitelist()
 {
     static const QStringList keys = {
         QStringLiteral("chuangjie.agents.workspace.v1"),
         QStringLiteral("chuangjie.agents.prompt-templates.v1"),
+        QStringLiteral("chuangjie.agents.ui.v1"),
         QStringLiteral("chuangjie.deviceStatus.style"),
         QStringLiteral("chuangjie.materials.library.v1"),
         QStringLiteral("chuangjie-launcher-theme"),
@@ -116,6 +288,23 @@ bool validateStoreObject(const QJsonObject& object, QVariantMap* values, QString
 }
 
 } // namespace
+
+void LauncherLocalStore::readLegacyAgentStorage()
+{
+    if (m_readingLegacyAgents) return;
+    const QString profile = QDir(m_dataRoot).filePath(QStringLiteral("webview2"));
+    const QString storage = QDir(profile).filePath(QStringLiteral("EBWebView/Default/Local Storage/leveldb"));
+    if (!QFileInfo(storage).isDir() || hasUnsupportedReparsePoint(storage)) {
+        QTimer::singleShot(0, this, [this] { emit legacyAgentStorageRead({{QStringLiteral("ok"), true}}); });
+        return;
+    }
+    m_readingLegacyAgents = true;
+    auto* read = new LegacyAgentRead(this, [this](QVariantMap result) {
+        m_readingLegacyAgents = false;
+        emit legacyAgentStorageRead(result);
+    });
+    read->start(profile);
+}
 
 LauncherLocalStore::LauncherLocalStore(QString dataRoot, QObject* parent)
     : QObject(parent),
