@@ -134,6 +134,7 @@ class FakeGitHub:
         self.assets = [self.asset()] if existing else []
         self.main_tree = release.EMPTY_TREE
         self.tag_tree = release.EMPTY_TREE
+        self.release_tag_exists = True
         self.newer = False
         self.wrong_repo = False
         self.upload_bad_digest = False
@@ -150,6 +151,9 @@ class FakeGitHub:
             if path == '':
                 return {'full_name': 'other/repo' if self.wrong_repo else release.REPO, 'private': False, 'default_branch': 'main'}
             if path == '/git/ref/heads/main': return {'object': {'type': 'commit', 'sha': 'a' * 40}}
+            if path == '/git/ref/tags/' + self.plan.tag:
+                if not self.release_tag_exists: raise release.GitHubError(404)
+                return {'object': {'type': 'commit', 'sha': 'b' * 40}}
             if path.startswith('/git/ref/tags/'): return {'object': {'type': 'commit', 'sha': 'b' * 40}}
             if path == '/git/commits/' + 'a' * 40: return {'tree': {'sha': self.main_tree}}
             if path == '/git/commits/' + 'b' * 40: return {'tree': {'sha': self.tag_tree}}
@@ -402,7 +406,7 @@ class PublishTests(ProductFixture):
         writes = [c for c in api.calls if c[0] != 'GET']
         self.assertEqual([c[0] for c in writes], ['POST', 'UPLOAD', 'PATCH'])
         self.assertEqual(writes[0][1], '/releases')
-        self.assertEqual(writes[0][2]['target_commitish'], 'a' * 40)
+        self.assertEqual(writes[0][2]['target_commitish'], 'b' * 40)
         self.assertEqual(writes[1][2], self.exe.resolve())
         self.assertTrue(writes[0][2]['draft'])
         metadata = f'CHUANGJIE_UPDATE_V1|{plan.version}|{plan.asset_name}|{plan.size}|{plan.sha256}'
@@ -424,12 +428,28 @@ class PublishTests(ProductFixture):
 
     def test_stops_before_write_for_wrong_repo_newer_release_or_nonempty_tree(self):
         plan = release.prepare_installer(self.root)
-        for field, value in [('wrong_repo', True), ('newer', True), ('main_tree', 'c' * 40), ('tag_tree', 'c' * 40)]:
+        cases = [
+            ('wrong_repo', True, True),
+            ('newer', True, True),
+            ('main_tree', 'c' * 40, False),
+            ('tag_tree', 'c' * 40, True),
+        ]
+        for field, value, release_tag_exists in cases:
             with self.subTest(field=field):
                 api = FakeGitHub(plan)
                 setattr(api, field, value)
+                api.release_tag_exists = release_tag_exists
                 with self.assertRaises(ValueError): release.publish(plan, api)
                 self.assertTrue(all(c[0] == 'GET' for c in api.calls))
+
+    def test_empty_release_tag_allows_nonempty_default_branch(self):
+        plan = release.prepare_installer(self.root)
+        api = FakeGitHub(plan, existing=False)
+        api.main_tree = 'c' * 40
+        result = release.publish(plan, api)
+        create = next(call for call in api.calls if call[0] == 'POST')
+        self.assertEqual(create[2]['target_commitish'], 'b' * 40)
+        self.assertEqual(result['Version'], plan.version)
 
     def test_extra_remote_attachment_or_wrong_exe_never_overwritten(self):
         plan = release.prepare_installer(self.root)

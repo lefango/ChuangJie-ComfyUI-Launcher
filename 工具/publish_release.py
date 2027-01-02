@@ -498,7 +498,8 @@ def publish(plan, api, verify_only=False, *, source=None):
     if repo.get('full_name') != REPO or repo.get('private') is not False:
         raise ValueError('仅允许已有的指定公开仓库；不会新建仓库')
     main = api.request('GET', '/git/ref/heads/' + urllib.parse.quote(repo['default_branch'], safe='/'))
-    target = require_empty_commit(api, main['object'])
+    tag = optional_get(api, '/git/ref/tags/' + plan.tag)
+    target = require_empty_commit(api, tag['object'] if tag else main['object'])
     latest = optional_get(api, '/releases/latest')
     if latest and not re.fullmatch(r'v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)', latest['tag_name']):
         if verify_only:
@@ -507,9 +508,6 @@ def publish(plan, api, verify_only=False, *, source=None):
         latest = optional_get(api, '/releases/latest')
     if latest and version_tuple(latest['tag_name'].removeprefix('v')) > version_tuple(plan.version):
         raise ValueError('远端已有更高版本，拒绝上传旧安装程序')
-    tag = optional_get(api, '/git/ref/tags/' + plan.tag)
-    if tag:
-        require_empty_commit(api, tag['object'])
     item = find_release(api, plan.tag)
     if item is None:
         if verify_only:
