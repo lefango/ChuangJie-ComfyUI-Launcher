@@ -1,6 +1,0 @@
-.model-live .library-filter-panel,
-.model-live .library-results {
-  display: flex;
-  flex: 1 0 auto;
-  flex-direction: column;
-}

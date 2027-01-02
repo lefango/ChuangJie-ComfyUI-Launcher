@@ -1,1 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include="../../../ChuangJie.Launcher.Core/ChuangJie.Launcher.Core.csproj" /></ItemGroup></Project>

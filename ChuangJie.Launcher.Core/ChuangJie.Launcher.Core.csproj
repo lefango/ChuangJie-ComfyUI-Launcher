@@ -1,1 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><InternalsVisibleTo Include="ChuangJie.Launcher.Tests" /></ItemGroup></Project>
