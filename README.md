@@ -68,3 +68,7 @@ pwsh -NoProfile -File .\工具\构建成品.ps1 `
 - `工具/`：构建、装配、安装和验收脚本
 
 许可证与第三方依赖说明见 [frontend/THIRD_PARTY_NOTICES.txt](frontend/THIRD_PARTY_NOTICES.txt) 和 [Qt-LICENSE.txt](ChuangJie.Launcher.Native/Qt-LICENSE.txt)。
+
+## GitHub
+
+桌面应用源码与构建说明位于 [ComfyUI-Launcher 分支](https://github.com/lefango/ChuangJie-ComfyUI-Launcher/tree/ComfyUI-Launcher)。问题反馈请前往 [GitHub Issues](https://github.com/lefango/ChuangJie-ComfyUI-Launcher/issues)，并附上启动器版本、复现步骤和相关日志。
