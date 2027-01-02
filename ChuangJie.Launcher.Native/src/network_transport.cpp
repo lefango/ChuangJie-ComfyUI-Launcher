@@ -1350,7 +1350,7 @@ ProbeResult MirrorRouter::probe(const QString& requestedChannel, const Source& s
     QNetworkAccessManager manager;
     manager.setProxy(proxy);
     QNetworkRequest request(target);
-    request.setRawHeader("User-Agent", "ChuangJie-Launcher/0.9.3");
+    request.setRawHeader("User-Agent", "ChuangJie-Launcher/0.9.4");
     if (route_detail::isGitChannel(channel))
         request.setRawHeader("Git-Protocol", "version=2");
     const bool binary = target.path().endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive)
@@ -1377,7 +1377,7 @@ ProbeResult MirrorRouter::probe(const QString& requestedChannel, const Source& s
         if (!wheel)
             return result;
         QNetworkRequest wheelRequest(*wheel);
-        wheelRequest.setRawHeader("User-Agent", "ChuangJie-Launcher/0.9.3");
+        wheelRequest.setRawHeader("User-Agent", "ChuangJie-Launcher/0.9.4");
         wheelRequest.setRawHeader("Range", "bytes=0-65535");
         const auto downloaded = route_detail::fetch(manager, wheelRequest,
             route_detail::kWheelSampleBytes, timeout, cancelled);

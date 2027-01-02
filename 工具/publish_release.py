@@ -18,7 +18,8 @@ import xml.etree.ElementTree as ET
 REPO = 'lefango/ChuangJie-ComfyUI-Launcher'
 REPOSITORY_URL = 'https://github.com/' + REPO
 EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
-ROOT = Path(__file__).resolve().parents[2]
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+ROOT = REPOSITORY_ROOT.parent
 
 
 def version_tuple(value):
@@ -109,7 +110,7 @@ def check_stream(stream, plan):
 
 def prepare_installer(root=ROOT):
     root = Path(root).resolve()
-    source = Path(__file__).resolve().parents[1] if root == ROOT else root / '源码'
+    source = REPOSITORY_ROOT if root == ROOT else root / '源码'
     props = source / 'Directory.Build.props'
     current = props.is_file()
     version_file = props if current else source / 'ChuangJie.Launcher.App/ChuangJie.Launcher.App.csproj'
@@ -629,7 +630,7 @@ def main(argv=None):
         publish(plan, api, source=source)
     summary = publish(plan, api, verify_only=True, source=source)
     summary['SourceSnapshot'] = source.snapshot
-    dest = ROOT / '文档/发布记录' / plan.version
+    dest = REPOSITORY_ROOT / '文档/发布记录' / plan.version
     dest.mkdir(parents=True, exist_ok=True)
     (dest / 'GitHub发布校验.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
     print(json.dumps(summary, ensure_ascii=False))

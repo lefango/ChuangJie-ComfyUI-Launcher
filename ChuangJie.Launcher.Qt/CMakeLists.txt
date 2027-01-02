@@ -1,6 +1,6 @@
 ﻿cmake_minimum_required(VERSION 3.21)
 
-project(ChuangJie.Launcher.Qt VERSION 0.9.3 LANGUAGES CXX)
+project(ChuangJie.Launcher.Qt VERSION 0.9.4 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "ChuangJie.Launcher.Qt production host requires Windows x64 and MSVC.")

@@ -48,6 +48,26 @@ class ProductFixture(unittest.TestCase):
 
 
 class ProductTests(ProductFixture):
+    def test_current_repository_layout_uses_sibling_product(self):
+        checkout = self.root / 'ComfyUI-Launcher'
+        (checkout / 'Directory.Build.props').parent.mkdir(parents=True)
+        (checkout / 'Directory.Build.props').write_text('<Project><PropertyGroup><Version>0.1.3</Version></PropertyGroup></Project>')
+        notes = checkout / '文档/发布记录/0.1.3/发布说明.md'
+        notes.parent.mkdir(parents=True)
+        notes.write_text('# 创界 ComfyUI 启动器 0.1.3\n\n## 软件用途\n管理独立 ComfyUI 环境。\n\n## 本次更新\n加入安全的自动更新检查。\n', encoding='utf-8')
+        product = self.root / '成品/0.1.3'
+        product.mkdir(parents=True)
+        exe = product / 'ChuangJie-ComfyUI-Launcher-0.1.3-win-x64-Setup.exe'
+        exe.write_bytes(self.exe.read_bytes())
+        manifest = {'Version': '0.1.3', 'Installer': {'Path': exe.name, 'Size': exe.stat().st_size,
+                                                       'SHA256': hashlib.sha256(exe.read_bytes()).hexdigest()}}
+        (product / '文件清单.json').write_text(json.dumps(manifest), encoding='utf-8')
+        with (mock.patch.object(release, 'ROOT', self.root),
+              mock.patch.object(release, 'REPOSITORY_ROOT', checkout)):
+            plan = release.prepare_installer(self.root)
+        self.assertEqual(plan.path, exe.resolve())
+        self.assertIn('加入安全的自动更新检查。', plan.notes)
+
     def test_selects_only_current_installer_ignoring_local_docs(self):
         for name in ['README.md', '使用说明.md', 'SHA256.txt', 'source.zip']:
             (self.product / name).write_text('local only')

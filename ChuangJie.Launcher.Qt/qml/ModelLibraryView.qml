@@ -33,6 +33,9 @@ Item {
     property int total: 0
     property var categories: []
     property var items: []
+    property var cardCoverSources: ({})
+    property var cardCoverFailures: ({})
+    property var cardCoverQueue: []
     property var editor: null
     property bool confirmDelete: false
     property string localCoverData: ""
@@ -211,6 +214,7 @@ Item {
             "environmentId": environmentId,
             "fingerprint": synchronizedEnvironment,
             "identity": stableIdentity(identity),
+            "startedAt": Date.now(),
             "query": operation === "library" ? JSON.stringify(payload.query) : "",
             "coverKey": operation === "cover" ? payload.body.key : ""
         }
@@ -251,6 +255,8 @@ Item {
     }
     function failRequest(message, code, uncertainWrite) {
         const operation = pendingContext ? pendingContext.operation : ""
+        const cardCoverKey = pendingContext && pendingContext.cardCover
+                ? String(pendingContext.coverKey || "") : ""
         const hadRecovery = recovery !== null
         clearPending()
         if (hadRecovery) {
@@ -265,7 +271,12 @@ Item {
             return
         }
         if (operation === "cover") {
-            if (editor && !localCoverData) localCoverError = String(message || "封面读取失败。")
+            if (cardCoverKey) {
+                failCardCoverLoad(cardCoverKey, message)
+            } else if (editor && !localCoverData) {
+                localCoverError = String(message || "封面读取失败。")
+            }
+            pumpCardCoverQueue()
             return
         }
         const write = writeOperationName(operation)
@@ -316,6 +327,8 @@ Item {
     }
     function selectFilter(nextFilter, nextCategory) {
         searchTimer.stop()
+        cardCoverQueue = []
+        if (pendingContext && pendingContext.cardCover) clearPending()
         filter = nextFilter === "uncategorized" ? "uncategorized" : "categories"
         categoryId = nextCategory !== undefined ? String(nextCategory || "") : ""
         offset = 0
@@ -324,6 +337,8 @@ Item {
     function setQuery(value) {
         const next = String(value || "").slice(0, 200)
         if (next === query) return
+        cardCoverQueue = []
+        if (pendingContext && pendingContext.cardCover) clearPending()
         query = next
         offset = 0
         if (connected && active) {
@@ -334,17 +349,30 @@ Item {
     }
     function changePage(direction) {
         if (!connected || requestBusy) return
+        cardCoverQueue = []
         offset = Math.max(0, offset + direction * limit)
         loadLibrary()
     }
     function openEditor(kind, record) {
-        if (!connected || !identity || requestBusy || !environmentReady) return
+        const cardCoverPending = pendingContext && pendingContext.cardCover === true
+        if (!connected || !identity || (requestBusy && !cardCoverPending) || !environmentReady) return
+        if (cardCoverPending) {
+            const coverKey = String(pendingContext.coverKey || "")
+            clearPending()
+            if (coverKey && !cardCoverSource(coverKey) && !cardCoverFailures[coverKey]
+                    && !cardCoverQueue.includes(coverKey)) {
+                const queue = asList(cardCoverQueue).slice()
+                queue.unshift(coverKey)
+                cardCoverQueue = queue
+            }
+        }
         const recordState = String((record && record.state) || "")
         if (kind !== "category" && (recordState === "missing" || recordState === "ambiguous"
                 || (record && (record.missing === true || record.ambiguous === true)))) {
             notify(recordState === "ambiguous" || (record && record.ambiguous === true)
                    ? "多个根目录存在同名模型，请先整理目录后再编辑。"
                    : "模型文件缺失，无法打开编辑。")
+            pumpCardCoverQueue()
             return
         }
         let base = clone(record || ({}))
@@ -371,6 +399,8 @@ Item {
         confirmDelete = false
         if (/^[a-f0-9]{64}\.png$/.test(String(base.cover || "")))
             request("cover", { "body": { "key": base.cover } })
+        else
+            pumpCardCoverQueue()
     }
     function createCategory() {
         openEditor("category", {
@@ -391,12 +421,76 @@ Item {
         editor = null
         confirmDelete = false
         resetCover()
+        pumpCardCoverQueue()
     }
     function resetCover() {
         localCoverData = ""
         localCoverName = ""
         localCoverError = ""
         existingCoverUrl = ""
+    }
+    function cardCoverSource(key) {
+        return String(cardCoverSources[String(key || "")] || "")
+    }
+    function cardCoverState(key) {
+        const coverKey = String(key || "")
+        if (!coverKey) return "无封面"
+        if (cardCoverFailures[coverKey]) return String(cardCoverFailures[coverKey])
+        if (cardCoverSources[coverKey]) return ""
+        if (!/^[a-f0-9]{64}\.png$/.test(coverKey)) return "封面标识无效"
+        return "正在加载封面…"
+    }
+    function loadCardCover(key) {
+        const coverKey = String(key || "")
+        if (!/^[a-f0-9]{64}\.png$/.test(coverKey)
+                || cardCoverSources[coverKey] || cardCoverFailures[coverKey]
+                || cardCoverQueue.includes(coverKey)) return
+        if (pendingContext && pendingContext.operation === "cover"
+                && pendingContext.coverKey === coverKey) return
+        const queue = asList(cardCoverQueue).slice()
+        queue.push(coverKey)
+        cardCoverQueue = queue
+        pumpCardCoverQueue()
+    }
+    function pumpCardCoverQueue() {
+        if (requestBusy || movePending || editor || !active || !connected || !environmentReady
+                || cardCoverQueue.length === 0) return
+        if (libraryRefreshPending) {
+            Qt.callLater(loadLibrary)
+            return
+        }
+        const queue = asList(cardCoverQueue).slice()
+        let coverKey = ""
+        while (queue.length > 0 && coverKey.length === 0) {
+            const candidate = String(queue.shift() || "")
+            if (!cardCoverSources[candidate] && !cardCoverFailures[candidate]) coverKey = candidate
+        }
+        cardCoverQueue = queue
+        if (!coverKey) return
+        request("cover", { "body": { "key": coverKey } }, { "cardCover": true })
+    }
+    function failCardCoverLoad(key, message) {
+        const coverKey = String(key || "")
+        if (!coverKey) return
+        const nextSources = clone(cardCoverSources)
+        delete nextSources[coverKey]
+        cardCoverSources = nextSources
+        const nextFailures = clone(cardCoverFailures)
+        nextFailures[coverKey] = String(message || "封面读取失败，刷新可重试。")
+        cardCoverFailures = nextFailures
+        pumpCardCoverQueue()
+    }
+    function failCardCoverImage(key) {
+        failCardCoverLoad(key, "封面图片无法显示，刷新可重试。")
+    }
+    function scheduleCardCoverLoads() {
+        if (!active || !connected || !environmentReady) return
+        if (filter === "categories") {
+            for (let index = 0; index < visibleCategories.length; ++index)
+                loadCardCover(visibleCategories[index].cover)
+        }
+        for (let index = 0; index < visibleItems.length; ++index)
+            loadCardCover(visibleItems[index].cover)
     }
     function pickCover(url) {
         if (!editor || editor.saving || !active || !environmentReady) return
@@ -412,6 +506,7 @@ Item {
         if (pendingContext && pendingContext.operation === "cover") clearPending()
         resetCover()
         updateEditorField("cover", null)
+        pumpCardCoverQueue()
     }
     function markEdited(field) {
         if (!editor) return []
@@ -571,6 +666,8 @@ Item {
             offset = Math.max(0, Math.floor(Math.max(0, total - 1) / Math.max(1, limit)) * limit)
             libraryRefreshPending = true
         }
+        cardCoverFailures = ({})
+        scheduleCardCoverLoads()
         return true
     }
     function findRecoveryMatch() {
@@ -714,6 +811,9 @@ Item {
                 return
             }
             existingCoverUrl = "data:image/png;base64," + localCoverData
+            const uploadedSources = clone(cardCoverSources)
+            uploadedSources[String(event.result.cover)] = existingCoverUrl
+            cardCoverSources = uploadedSources
             localCoverData = ""
             localCoverName = ""
             editor = Object.assign({}, editor, {
@@ -723,15 +823,34 @@ Item {
             return
         }
         if (context.operation === "cover") {
+            if (context.cardCover) {
+                const cardResult = event.result
+                if (cardResult && cardResult.mime === "image/png"
+                        && typeof cardResult.data === "string"
+                        && cardResult.data.length > 0 && cardResult.data.length <= 3 * 1024 * 1024
+                        && /^[A-Za-z0-9+/=\r\n]+$/.test(cardResult.data)) {
+                    const loadedSources = clone(cardCoverSources)
+                    loadedSources[String(context.coverKey)] = "data:image/png;base64," + cardResult.data
+                    cardCoverSources = loadedSources
+                } else {
+                    failCardCoverLoad(context.coverKey, "资料库返回的封面数据无效。")
+                }
+                pumpCardCoverQueue()
+                return
+            }
             if (!editor || localCoverData || editor.values.cover !== context.coverKey) return
             const result = event.result
             if (result && result.mime === "image/png" && typeof result.data === "string"
                     && result.data.length > 0 && result.data.length <= 3 * 1024 * 1024
                     && /^[A-Za-z0-9+/=\r\n]+$/.test(result.data)) {
                 existingCoverUrl = "data:image/png;base64," + result.data
+                const loadedSources = clone(cardCoverSources)
+                loadedSources[String(context.coverKey)] = existingCoverUrl
+                cardCoverSources = loadedSources
             } else {
                 localCoverError = "资料库返回的封面数据无效。"
             }
+            pumpCardCoverQueue()
             return
         }
         if (context.operation === "delete-empty-category" || context.operation === "delete-lora-file") {
@@ -769,6 +888,9 @@ Item {
             libraryRefreshPending = false
             identity = null
             connected = false
+            cardCoverSources = ({})
+            cardCoverFailures = ({})
+            cardCoverQueue = []
             categories = []
             items = []
             total = 0
@@ -814,7 +936,6 @@ Item {
             }
         }
     }
-
     Connections {
         target: view.adapter
         function onEventReceived(event) {
@@ -1030,7 +1151,7 @@ Item {
                             id: categoryCard
                             required property var modelData
                             Layout.fillWidth: true
-                            Layout.preferredHeight: 116
+                            Layout.preferredHeight: 210
                             radius: 10
                             color: view.theme.surface
                             border.color: view.theme.border
@@ -1042,10 +1163,52 @@ Item {
                             }
                             ColumnLayout {
                                 anchors.fill: parent
-                                anchors.margins: 12
-                                spacing: 4
+                                spacing: 0
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    Layout.minimumHeight: 120
+                                    color: view.theme.panelRaised
+                                    clip: true
+                                    Image {
+                                        anchors.fill: parent
+                                        anchors.margins: 5
+                                        source: view.cardCoverSource(categoryCard.modelData.cover)
+                                        visible: source.toString().length > 0
+                                        fillMode: Image.PreserveAspectFit
+                                        asynchronous: true
+                                        cache: true
+                                        onStatusChanged: {
+                                            if (status === Image.Error && categoryCard.modelData.cover)
+                                                view.failCardCoverImage(categoryCard.modelData.cover)
+                                        }
+                                    }
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "▧"
+                                        color: view.theme.textFaint
+                                        font.pixelSize: 32
+                                        visible: view.cardCoverSource(categoryCard.modelData.cover).length === 0
+                                    }
+                                    Text {
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.bottom: parent.bottom
+                                        anchors.margins: 10
+                                        horizontalAlignment: Text.AlignHCenter
+                                        text: view.cardCoverState(categoryCard.modelData.cover)
+                                        color: view.theme.textMuted
+                                        font.pixelSize: 10
+                                        elide: Text.ElideRight
+                                        visible: text.length > 0
+                                    }
+                                }
                                 RowLayout {
                                     Layout.fillWidth: true
+                                    Layout.preferredHeight: 42
+                                    Layout.leftMargin: 10
+                                    Layout.rightMargin: 8
+                                    spacing: 6
                                     Text {
                                         Layout.fillWidth: true
                                         text: String(categoryCard.modelData.name || "")
@@ -1061,12 +1224,6 @@ Item {
                                         enabled: view.connected && (!view.editor || !view.editor.saving)
                                         onClicked: view.openEditor("category", categoryCard.modelData)
                                     }
-                                }
-                                Text {
-                                    Layout.fillWidth: true
-                                    text: "进入分类"
-                                    color: view.theme.textMuted
-                                    font.pixelSize: 10
                                 }
                             }
                         }
@@ -1086,7 +1243,7 @@ Item {
                             id: itemCard
                             required property var modelData
                             Layout.fillWidth: true
-                            Layout.preferredHeight: 134
+                            Layout.preferredHeight: 190
                             radius: 10
                             color: view.theme.surface
                             border.color: view.theme.border
@@ -1098,27 +1255,44 @@ Item {
                                 spacing: 6
                                 Rectangle {
                                     Layout.fillWidth: true
-                                    Layout.preferredHeight: 78
+                                    Layout.fillHeight: true
+                                    Layout.minimumHeight: 110
                                     radius: 8
                                     color: view.theme.panelRaised
                                     border.color: view.theme.border
                                     border.width: 1
                                     clip: true
-                                    ColumnLayout {
+                                    Image {
+                                        anchors.fill: parent
+                                        anchors.margins: 5
+                                        source: view.cardCoverSource(itemCard.modelData.cover)
+                                        visible: source.toString().length > 0
+                                        fillMode: Image.PreserveAspectFit
+                                        asynchronous: true
+                                        cache: true
+                                        onStatusChanged: {
+                                            if (status === Image.Error && itemCard.modelData.cover)
+                                                view.failCardCoverImage(itemCard.modelData.cover)
+                                        }
+                                    }
+                                    Text {
                                         anchors.centerIn: parent
-                                        spacing: 2
-                                        Text {
-                                            Layout.alignment: Qt.AlignHCenter
-                                            text: "▧"
-                                            color: view.theme.textFaint
-                                            font.pixelSize: 22
-                                        }
-                                        Text {
-                                            Layout.alignment: Qt.AlignHCenter
-                                            text: itemCard.modelData.cover ? "封面需媒体桥" : "无封面"
-                                            color: view.theme.textMuted
-                                            font.pixelSize: 9
-                                        }
+                                        text: "▧"
+                                        color: view.theme.textFaint
+                                        font.pixelSize: 28
+                                        visible: view.cardCoverSource(itemCard.modelData.cover).length === 0
+                                    }
+                                    Text {
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.bottom: parent.bottom
+                                        anchors.margins: 8
+                                        horizontalAlignment: Text.AlignHCenter
+                                        text: view.cardCoverState(itemCard.modelData.cover)
+                                        color: view.theme.textMuted
+                                        font.pixelSize: 9
+                                        elide: Text.ElideRight
+                                        visible: text.length > 0
                                     }
                                     MouseArea {
                                         anchors.fill: parent

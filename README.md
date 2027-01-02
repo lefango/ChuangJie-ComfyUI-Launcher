@@ -27,7 +27,7 @@
 
 ## 发布与升级
 
-Windows x64 完整安装程序、便携版、源码和 SHA-256 校验信息可从项目 Releases 获取。覆盖安装时选择原安装目录。0.8.9 使用另一个仓库的更新通道，从该版本升级时请手动运行安装程序。详情见 [Releases](https://github.com/lefango/ChuangJie-ComfyUI-Launcher/releases) 和 [0.9.3 发布说明](文档/发布记录/0.9.3/发布说明.md)。
+Windows x64 完整安装程序、便携版、源码和 SHA-256 校验信息可从项目 Releases 获取。覆盖安装时选择原安装目录。0.8.9 使用另一个仓库的更新通道，从该版本升级时请手动运行安装程序。详情见 [Releases](https://github.com/lefango/ChuangJie-ComfyUI-Launcher/releases) 和 [0.9.4 发布说明](文档/发布记录/0.9.4/发布说明.md)。
 
 ## 从本仓库构建
 
@@ -39,7 +39,7 @@ Windows x64 完整安装程序、便携版、源码和 SHA-256 校验信息可�
 
 ### Windows x64 安装包
 
-使用 PowerShell 7 运行 `工具/构建成品.ps1`。脚本接收 Qt Release 构建目录，装配 Qt 和 WebView2 运行依赖，使用 .NET 10 SDK 发布自包含的扩展宿主和分享密码工具，并调用 Inno Setup 6。成品默认写入仓库上一级的 `成品/0.9.3/`。
+使用 PowerShell 7 运行 `工具/构建成品.ps1`。脚本接收 Qt Release 构建目录，装配 Qt 和 WebView2 运行依赖，使用 .NET 10 SDK 发布自包含的扩展宿主和分享密码工具，并调用 Inno Setup 6。成品默认写入仓库上一级的 `成品/0.9.4/`。
 
 参数中的路径按本机构建环境填写。Qt 套件不含 WebP 插件时，通过 `-WebPPlugin` 提供匹配 Qt 版本和架构的 `qwebp.dll`。
 

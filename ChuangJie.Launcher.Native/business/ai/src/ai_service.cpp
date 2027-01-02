@@ -797,7 +797,7 @@ AiError AiSettingsStore::performRequest(const QByteArray& method, const QString&
     QNetworkRequest request{QUrl(url)};
     request.setRawHeader("Accept", "application/json");
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    request.setRawHeader("User-Agent", "ChuangJie-Launcher/0.9.3");
+    request.setRawHeader("User-Agent", "ChuangJie-Launcher/0.9.4");
     if (!apiKey.trimmed().isEmpty())
         request.setRawHeader("Authorization", QByteArrayLiteral("Bearer ") + apiKey.trimmed().toUtf8());
 

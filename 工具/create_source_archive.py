@@ -36,7 +36,7 @@ REQUIRED_PATHS = {
     'Directory.Build.props',
     'README.md',
     '文档/使用说明.md',
-    '文档/发布记录/0.9.3/发布说明.md',
+    '文档/发布记录/0.9.4/发布说明.md',
     'ChuangJie.Launcher.Qt/CMakeLists.txt',
     'ChuangJie.Launcher.Qt/main.cpp',
     'ChuangJie.Launcher.Native/CMakeLists.txt',
